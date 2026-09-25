@@ -882,6 +882,10 @@ fn run_whisper(
     params.set_suppress_blank(true);
     params.set_suppress_nst(true);
     params.set_no_speech_thold(0.6);
+    // No earlier text as a prompt: with it whisper can get stuck repeating one
+    // invented sentence for minutes, over real speech too (the built-in mic
+    // picking up a quiet room). Like condition_on_previous_text=False.
+    params.set_n_max_text_ctx(0);
     // Word times, so a segment can be split where the speaker changes.
     params.set_token_timestamps(true);
     params.set_split_on_word(true);
@@ -1086,11 +1090,26 @@ fn phrases(
     let pieces = sentences;
 
     // Who said it, then glue neighbours by the same speaker back together.
+    let floor = noise_floor(mixed);
+    let debug = std::env::var_os("MEETING_RECORDER_DEBUG").is_some();
     let mut segments: Vec<Segment> = Vec::new();
-    for piece in pieces {
-        let text = piece.words.join(" ");
+    for mut piece in pieces {
         let whole = per_segment.get(&piece.segment) == Some(&piece.words.len());
-        if is_noise_marker(&text) || is_hallucination(&text, &piece, whole, mixed) {
+        let said = piece.words.len();
+        // "když když když když zavolám": whisper stuck on a word or a phrase.
+        piece.words = collapse_repeats(&piece.words);
+        let text = piece.words.join(" ");
+        let looped = said >= 6 && piece.words.len() <= 4 && said >= piece.words.len() * 3;
+        if is_noise_marker(&text) || looped || is_hallucination(&text, &piece, whole, mixed, floor)
+        {
+            if debug {
+                let level = span_level(mixed, piece.start_ms, piece.end_ms);
+                eprintln!(
+                    "dropped [{}] level {level:.4} floor {floor:.4} no_speech {:.2} looped {looped}: {text}",
+                    clock(piece.start_ms),
+                    piece.no_speech
+                );
+            }
             continue;
         }
         // The whole piece goes to the speaker it overlaps most.
@@ -1127,11 +1146,21 @@ fn phrases(
         }
     }
 
-    fn is_hallucination(text: &str, piece: &Phrase, whole: bool, mixed: &[f32]) -> bool {
-        let span = &mixed[ms_to_sample(piece.start_ms).min(mixed.len())
-            ..ms_to_sample(piece.end_ms).min(mixed.len())];
-        let level = rms(span);
-        if level < 0.004 || piece.no_speech > 0.85 {
+    fn is_hallucination(
+        text: &str,
+        piece: &Phrase,
+        whole: bool,
+        mixed: &[f32],
+        floor: f32,
+    ) -> bool {
+        let level = span_level(mixed, piece.start_ms, piece.end_ms);
+        // A built-in mic hears the room all the time: barely above its own
+        // noise floor is the room, not somebody talking.
+        if is_subtitle_credit(text)
+            || level < 0.004
+            || level < floor * NOISE_MARGIN
+            || piece.no_speech > 0.85
+        {
             return true; // whisper talking over silence
         }
         // The things whisper says when it hears nothing, from its subtitle diet.
@@ -1139,6 +1168,63 @@ fn phrases(
     }
 
     segments
+}
+
+/// How far above a track's noise floor a line has to be to count as speech.
+const NOISE_MARGIN: f32 = 2.0;
+
+fn span_level(track: &[f32], start_ms: i64, end_ms: i64) -> f32 {
+    rms(&track[ms_to_sample(start_ms).min(track.len())..ms_to_sample(end_ms).min(track.len())])
+}
+
+/// The level of a track when nobody on it speaks: the 10th percentile of its
+/// 30 ms frames. Digital silence (a quiet computer track) gives 0.
+fn noise_floor(track: &[f32]) -> f32 {
+    let mut levels: Vec<f32> = track.chunks(FRAME).map(rms).collect();
+    if levels.is_empty() {
+        return 0.0;
+    }
+    levels.sort_by(f32::total_cmp);
+    levels[levels.len() / 10]
+}
+
+/// Runs of the same word or phrase (up to four words) said three or more
+/// times in a row, cut back to one.
+fn collapse_repeats(words: &[String]) -> Vec<String> {
+    let key = |w: &String| -> String {
+        w.chars()
+            .filter(|c| c.is_alphanumeric())
+            .collect::<String>()
+            .to_lowercase()
+    };
+    let mut out: Vec<String> = words.to_vec();
+    for n in (1..=4).rev() {
+        let mut result: Vec<String> = Vec::with_capacity(out.len());
+        let mut i = 0;
+        while i < out.len() {
+            if i + n <= out.len() {
+                let unit: Vec<String> = out[i..i + n].iter().map(key).collect();
+                let mut times = 1;
+                while i + (times + 1) * n <= out.len()
+                    && out[i + times * n..i + (times + 1) * n]
+                        .iter()
+                        .map(key)
+                        .eq(unit.iter().cloned())
+                {
+                    times += 1;
+                }
+                if times >= 3 && unit.iter().all(|w| !w.is_empty()) {
+                    result.extend_from_slice(&out[i..i + n]);
+                    i += times * n;
+                    continue;
+                }
+            }
+            result.push(out[i].clone());
+            i += 1;
+        }
+        out = result;
+    }
+    out
 }
 
 /// Whether `text` ends a sentence: a full stop, question or exclamation mark,
@@ -1176,6 +1262,15 @@ fn is_stock_phrase(text: &str) -> bool {
         "vielen dank",
         "untertitel im auftrag des zdf",
         "merci",
+        "titulky vytvořil johnyx",
+        "titulky vytvořila johnyx",
+        "děkuji",
+        "děkujeme",
+        "děkuji vám",
+        "děkuji za pozornost",
+        "děkuji za sledování",
+        "díky za pozornost",
+        "na shledanou",
     ];
     let normalized: String = text
         .to_lowercase()
@@ -1183,7 +1278,20 @@ fn is_stock_phrase(text: &str) -> bool {
         .filter(|c| c.is_alphanumeric() || c.is_whitespace())
         .collect();
     let normalized = normalized.split_whitespace().collect::<Vec<_>>().join(" ");
-    STOCK.contains(&normalized.as_str()) || normalized.starts_with("subtitles by")
+    STOCK.contains(&normalized.as_str()) || is_subtitle_credit(text)
+}
+
+/// "Subtitles by ...", "Titulky vytvořil ...": credits from whisper's subtitle
+/// diet. Nobody says them in a meeting, so they go at any level.
+fn is_subtitle_credit(text: &str) -> bool {
+    const CREDITS: &[&str] = &["subtitles by", "titulky vytvořil", "titulky pro"];
+    let normalized: String = text
+        .to_lowercase()
+        .chars()
+        .filter(|c| c.is_alphanumeric() || c.is_whitespace())
+        .collect();
+    let normalized = normalized.split_whitespace().collect::<Vec<_>>().join(" ");
+    CREDITS.iter().any(|c| normalized.starts_with(c))
 }
 
 /// "[BLANK_AUDIO]", "(music)", "*applause*" and friends.
@@ -1387,6 +1495,34 @@ mod tests {
             speaker: speaker.into(),
             text: text.into(),
         }
+    }
+
+    #[test]
+    fn a_word_or_phrase_stuck_on_repeat_is_said_once() {
+        let words = |t: &str| t.split(' ').map(String::from).collect::<Vec<_>>();
+        assert_eq!(
+            collapse_repeats(&words("herdr když když když když zavolám")),
+            words("herdr když zavolám")
+        );
+        assert_eq!(
+            collapse_repeats(&words(
+                "Titulky vytvořil JohnyX Titulky vytvořil JohnyX Titulky vytvořil JohnyX"
+            )),
+            words("Titulky vytvořil JohnyX")
+        );
+        assert_eq!(
+            collapse_repeats(&words("jo jo, dobře")),
+            words("jo jo, dobře")
+        );
+    }
+
+    #[test]
+    fn subtitle_credits_are_never_speech() {
+        assert!(is_subtitle_credit("Titulky vytvořil JohnyX."));
+        assert!(is_subtitle_credit("Titulky vytvořil Jirka Kováček ..."));
+        assert!(is_subtitle_credit("Subtitles by the Amara.org community"));
+        assert!(!is_subtitle_credit("Ty titulky jsem nevytvořil já."));
+        assert!(is_stock_phrase("Děkuji za pozornost."));
     }
 
     #[test]
