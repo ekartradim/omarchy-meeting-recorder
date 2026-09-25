@@ -15,6 +15,7 @@ mod models;
 mod nemotron;
 mod player;
 mod settings;
+mod summary;
 mod theme;
 mod transcribe;
 mod ui;

@@ -96,6 +96,10 @@ When Omarchy has a default coding agent set (`omarchy default agent`, for instan
 
 Chapters are an extra, not a requirement: without an agent the button is simply not there and everything else works the same. The agent runs without any tools. It gets the transcript and the instructions, and can only answer with text.
 
+### Summary
+
+The same agent also writes a summary, in the language of the meeting: a few sentences, the topics, decisions and action items. It is saved as `summary.md` next to the transcript, and **Summary** on the done page shows it, with buttons to copy it or write it again. Transcribing again removes the old summary and writes a new one.
+
 ### Wears your Omarchy theme
 
 The app reads the palette of the current theme (`colors.toml`): the background, the accent, and the theme's own colours for the speakers, the waves and the animation. Switch themes while it is open and it follows.

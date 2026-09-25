@@ -20,6 +20,7 @@ use crate::export::{self, Format, export_audio, export_tracks};
 use crate::ipc::{self, SharedStatus, Status};
 use crate::meeting::{self, Manifest};
 use crate::player::Player;
+use crate::summary;
 use crate::transcribe::{self, Abort, CANCELLED, Event, LANGUAGES};
 use crate::{APP_ID, APP_NAME, settings};
 
@@ -143,6 +144,8 @@ struct Recorder {
     status_label: gtk::Label,
     button: gtk::Button,
     copy_button: gtk::Button,
+    summary_button: gtk::Button,
+    summarizing: Cell<bool>,
     again_button: gtk::Button,
     done_title_row: adw::EntryRow,
     done_group: adw::PreferencesGroup,
@@ -420,7 +423,14 @@ impl Recorder {
             .label("Copy transcript")
             .css_classes(["pill", "suggested-action"])
             .build();
-        left.append(&copy_button);
+        let summary_button = gtk::Button::builder()
+            .label("Summary")
+            .css_classes(["pill"])
+            .build();
+        let copy_row = gtk::Box::builder().spacing(8).homogeneous(true).build();
+        copy_row.append(&copy_button);
+        copy_row.append(&summary_button);
+        left.append(&copy_row);
 
         let actions = gtk::Box::builder().spacing(8).homogeneous(true).build();
         let open_button = gtk::Button::builder()
@@ -589,6 +599,8 @@ impl Recorder {
             status_label,
             button,
             copy_button,
+            summary_button,
+            summarizing: Cell::new(false),
             again_button,
             done_title_row,
             done_group,
@@ -919,6 +931,15 @@ impl Recorder {
             if let Some(dir) = r.result_dir.borrow().as_ref() {
                 let uri = gio::File::for_path(dir).uri();
                 let _ = gio::AppInfo::launch_default_for_uri(&uri, None::<&gio::AppLaunchContext>);
+            }
+        });
+
+        let weak = Rc::downgrade(self);
+        self.summary_button.connect_clicked(move |_| {
+            let Some(r) = weak.upgrade() else { return };
+            match r.summary_text() {
+                Some(text) => r.show_summary(&text),
+                None => r.generate_summary(),
             }
         });
 
@@ -1812,6 +1833,8 @@ impl Recorder {
             // Chapters of a previous transcript would point at lines that are gone.
             manifest.chapters.clear();
             manifest.chapters_by = None;
+            // So is a summary of it.
+            let _ = std::fs::remove_file(out.join(summary::FILE));
             let _ = meeting::write(&out, manifest);
         }
         std::fs::write(out.join("transcript.md"), markdown)
@@ -1867,6 +1890,7 @@ impl Recorder {
             // A fresh transcript gets chapters when an agent is around.
             if self.can_have_chapters() {
                 self.generate_chapters();
+                self.generate_summary();
             }
         }
         if self.quit_when_done.get()
@@ -1938,6 +1962,7 @@ impl Recorder {
             "dialog-warning-symbolic"
         }));
         self.copy_button.set_sensitive(markdown.is_some());
+        self.update_summary_button();
 
         while let Some(row) = self.transcript_list.row_at_index(0) {
             self.transcript_list.remove(&row);
@@ -2149,6 +2174,140 @@ impl Recorder {
                 }
             }
         });
+    }
+
+    fn summary_text(&self) -> Option<String> {
+        let dir = self.result_dir.borrow().clone()?;
+        std::fs::read_to_string(dir.join(summary::FILE)).ok()
+    }
+
+    /// "Summary" opens the saved one; without it the button asks the agent,
+    /// and without an agent it is not there.
+    fn update_summary_button(&self) {
+        let saved = self.summary_text().is_some();
+        let agent = self.default_agent().is_some();
+        self.summary_button.set_visible(saved || agent);
+        self.summary_button
+            .set_sensitive(saved || (!self.summarizing.get() && self.can_have_chapters()));
+        self.summary_button.set_label(if self.summarizing.get() {
+            "Summarizing…"
+        } else if saved {
+            "Summary"
+        } else {
+            "Summarize"
+        });
+    }
+
+    /// Asks the default agent for a summary in the background and saves it
+    /// as summary.md in the meeting's folder.
+    fn generate_summary(self: &Rc<Self>) {
+        if self.summarizing.get() {
+            return;
+        }
+        let (Some(agent), Some(dir)) = (self.default_agent(), self.result_dir.borrow().clone())
+        else {
+            return;
+        };
+        let lines = self.lines.borrow().clone();
+        self.summarizing.set(true);
+        self.update_summary_button();
+        let this = self.clone();
+        glib::spawn_future_local(async move {
+            let asked = agent.clone();
+            let result = gio::spawn_blocking(move || {
+                let lines: Vec<chapters::Line> = lines
+                    .iter()
+                    .map(|(start_ms, speaker, text)| chapters::Line {
+                        start_ms: *start_ms,
+                        speaker,
+                        text,
+                    })
+                    .collect();
+                summary::generate(&asked, &lines)
+            })
+            .await
+            .unwrap_or_else(|_| Err("the agent stopped unexpectedly".into()));
+            this.summarizing.set(false);
+            // Saved in the meeting it was made for, also when the folder was
+            // renamed meanwhile (same timestamp prefix).
+            let prefix = |p: &std::path::Path| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .map(|n| n.chars().take(12).collect::<String>())
+            };
+            let current = this.result_dir.borrow().clone();
+            let target = current.filter(|d| prefix(d) == prefix(&dir));
+            match (result, target) {
+                (Ok(text), Some(dir)) => {
+                    let _ = std::fs::write(dir.join(summary::FILE), text);
+                    this.toast("Summary ready");
+                }
+                (Ok(_), None) => {}
+                (Err(message), _) => {
+                    eprintln!("{APP_NAME}: summary: {message}");
+                    this.toast(&format!("{} could not make a summary", agent.name));
+                }
+            }
+            this.update_summary_button();
+        });
+    }
+
+    fn show_summary(self: &Rc<Self>, text: &str) {
+        let label = gtk::Label::builder()
+            .use_markup(true)
+            .label(summary::to_markup(text))
+            .wrap(true)
+            .selectable(true)
+            .xalign(0.0)
+            .yalign(0.0)
+            .margin_start(24)
+            .margin_end(24)
+            .margin_top(12)
+            .margin_bottom(24)
+            .build();
+        let scroll = gtk::ScrolledWindow::builder()
+            .child(&label)
+            .hscrollbar_policy(gtk::PolicyType::Never)
+            .vexpand(true)
+            .build();
+        let copy = gtk::Button::builder()
+            .icon_name("edit-copy-symbolic")
+            .tooltip_text("Copy summary")
+            .build();
+        let redo = gtk::Button::builder()
+            .icon_name("view-refresh-symbolic")
+            .tooltip_text("Summarize again")
+            .visible(self.default_agent().is_some())
+            .build();
+        let header = adw::HeaderBar::new();
+        header.pack_start(&copy);
+        header.pack_start(&redo);
+        let view = adw::ToolbarView::new();
+        view.add_top_bar(&header);
+        view.set_content(Some(&scroll));
+        let dialog = adw::Dialog::builder()
+            .title("Summary")
+            .content_width(680)
+            .content_height(760)
+            .child(&view)
+            .build();
+        let markdown = text.to_owned();
+        let weak = Rc::downgrade(self);
+        copy.connect_clicked(move |_| {
+            if let Some(r) = weak.upgrade() {
+                r.window.clipboard().set_text(&markdown);
+                r.toast("Copied to clipboard");
+            }
+        });
+        let weak = Rc::downgrade(self);
+        let shown = dialog.clone();
+        redo.connect_clicked(move |_| {
+            if let Some(r) = weak.upgrade() {
+                shown.close();
+                r.generate_summary();
+            }
+        });
+        dialog.present(Some(&self.window));
     }
 
     fn store_chapters(self: &Rc<Self>, dir: &std::path::Path, list: &[Chapter], agent: &Agent) {
