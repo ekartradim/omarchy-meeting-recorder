@@ -104,19 +104,23 @@ pub fn configured() -> String {
     if let Some(name) = OVERRIDE.lock().unwrap().clone() {
         return name;
     }
+    config_value("model").unwrap_or_else(|| DEFAULT.to_owned())
+}
+
+/// `key = "value"` from `config.toml`, when it is set and not empty.
+pub fn config_value(key: &str) -> Option<String> {
     std::fs::read_to_string(config_file())
         .ok()
         .and_then(|text| {
             text.lines().find_map(|line| {
-                let (key, value) = line.split_once('=')?;
-                (key.trim() == "model").then(|| {
+                let (k, value) = line.split_once('=')?;
+                (k.trim() == key).then(|| {
                     let value = value.split('#').next().unwrap_or("");
                     value.trim().trim_matches('"').to_owned()
                 })
             })
         })
-        .filter(|name| !name.is_empty())
-        .unwrap_or_else(|| DEFAULT.to_owned())
+        .filter(|value| !value.is_empty())
 }
 
 fn known(name: &str) -> Option<&'static Model> {

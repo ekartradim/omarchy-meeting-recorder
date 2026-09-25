@@ -430,7 +430,15 @@ pub fn run(agent: &Agent, prompt: &str, text: &str) -> Result<String, String> {
 }
 
 fn run_in(agent: &Agent, prompt: &str, dir: &Path) -> Result<String, String> {
-    let built = build(&agent.id, prompt, dir)?;
+    let mut built = build(&agent.id, prompt, dir)?;
+    // `agent_model = "…"` in config.toml picks the model for chapters and
+    // summary without touching the agent's own default. Claude Code only.
+    if let Some(model) = crate::models::config_value("agent_model")
+        .filter(|_| agent.id == "claude")
+    {
+        built.args.push("--model".into());
+        built.args.push(model.into());
+    }
     let (out_path, err_path) = (dir.join("stdout.txt"), dir.join("stderr.txt"));
     let stdout = std::fs::File::create(&out_path).map_err(|e| e.to_string())?;
     let stderr = std::fs::File::create(&err_path).map_err(|e| e.to_string())?;
