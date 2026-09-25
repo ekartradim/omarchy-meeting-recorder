@@ -100,6 +100,10 @@ Chapters are an extra, not a requirement: without an agent the button is simply 
 
 Put a few scripts of your own under **Actions** on the done page: store the transcript in your notes, publish it, mail it around. They go in `~/.config/omarchy-meeting-recorder/config.toml`, each with a name for the menu and a command. Until there is one, the button is **Add actions…** and explains how. See [Actions](#actions).
 
+### Summary
+
+The same agent also writes a summary, in the language of the meeting: a few sentences, the topics, decisions and action items. It is saved as `summary.md` next to the transcript, and **Summary** on the done page shows it, with buttons to copy it or write it again. Transcribing again removes the old summary and writes a new one.
+
 ### Wears your Omarchy theme
 
 The app reads the palette of the current theme (`colors.toml`): the background, the accent, and the theme's own colours for the speakers, the waves and the animation. Switch themes while it is open and it follows.
