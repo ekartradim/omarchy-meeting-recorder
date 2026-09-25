@@ -26,9 +26,10 @@ use crate::audio::{CHANNELS, RATE};
 pub const WHISPER_RATE: usize = 16_000;
 
 /// (code, label) in the order of the dropdown. "auto" lets whisper detect it.
-pub const LANGUAGES: [(&str, &str); 8] = [
+pub const LANGUAGES: [(&str, &str); 9] = [
     ("auto", "Auto-detect"),
     ("en", "English"),
+    ("cs", "Czech"),
     ("nl", "Dutch"),
     ("de", "German"),
     ("fr", "French"),
