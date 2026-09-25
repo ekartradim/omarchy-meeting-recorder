@@ -2279,9 +2279,14 @@ impl Recorder {
             .tooltip_text("Summarize again")
             .visible(self.default_agent().is_some())
             .build();
+        let edit_prompt = gtk::Button::builder()
+            .icon_name("document-edit-symbolic")
+            .tooltip_text("Edit the summary prompt")
+            .build();
         let header = adw::HeaderBar::new();
         header.pack_start(&copy);
         header.pack_start(&redo);
+        header.pack_end(&edit_prompt);
         let view = adw::ToolbarView::new();
         view.add_top_bar(&header);
         view.set_content(Some(&scroll));
@@ -2305,6 +2310,27 @@ impl Recorder {
             if let Some(r) = weak.upgrade() {
                 shown.close();
                 r.generate_summary();
+            }
+        });
+        let weak = Rc::downgrade(self);
+        edit_prompt.connect_clicked(move |_| {
+            let Some(r) = weak.upgrade() else { return };
+            match summary::ensure_prompt_file() {
+                Ok(path) => {
+                    // The editor picked in Omarchy; the default app for
+                    // Markdown is often a viewer.
+                    let editor = std::process::Command::new("omarchy-launch-editor")
+                        .arg(&path)
+                        .spawn();
+                    if let Ok(mut child) = editor {
+                        std::thread::spawn(move || child.wait());
+                    } else {
+                        let uri = gio::File::for_path(&path).uri();
+                        let _ = gio::AppInfo::launch_default_for_uri(&uri, None::<&gio::AppLaunchContext>);
+                    }
+                    r.toast("Edit the prompt, save, then summarize again");
+                }
+                Err(e) => r.toast(&format!("Could not create the prompt file: {e}")),
             }
         });
         dialog.present(Some(&self.window));
