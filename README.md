@@ -104,6 +104,8 @@ Put a few scripts of your own under **Actions** on the done page: store the tran
 
 The same agent also writes a summary, in the language of the meeting: a few sentences, the topics, decisions and action items. It is saved as `summary.md` next to the transcript, and **Summary** on the done page shows it, with buttons to copy it or write it again. Transcribing again removes the old summary and writes a new one.
 
+The summary follows a built-in prompt (TL;DR, key points, decisions, action items with owners, open questions). To change it, press the edit button in the summary dialog: it opens `~/.config/omarchy-meeting-recorder/summary-prompt.md`, starting from the built-in prompt. Delete the file to go back to the default.
+
 ### Wears your Omarchy theme
 
 The app reads the palette of the current theme (`colors.toml`): the background, the accent, and the theme's own colours for the speakers, the waves and the animation. Switch themes while it is open and it follows.

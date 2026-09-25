@@ -1,23 +1,58 @@
 //! Summary: like the chapters, an optional enrichment by the default agent
 //! after the transcript is done. It is kept as `summary.md` next to the
-//! transcript, so it is there in the folder too.
+//! transcript, so it is there in the folder too. The prompt can be replaced
+//! by writing `~/.config/omarchy-meeting-recorder/summary-prompt.md`.
 
 use crate::agent::{self, Agent};
 use crate::chapters::{self, Line};
+use crate::models;
+use std::path::PathBuf;
 
 pub const FILE: &str = "summary.md";
 
-const PROMPT: &str = "You get the transcript of a meeting, one line per turn, as \
-[time] Speaker: text. Write a summary for someone who was not there.
+/// The prompt used when the user has not written their own in `prompt_file()`.
+pub const DEFAULT_PROMPT: &str = "\
+You get the transcript of a meeting, one line per turn, as [time] Speaker: text.
+Write meeting notes for someone who was not there and has two minutes.
 
 Rules:
-- Write in the language of the transcript.
-- Markdown with these sections: ## Summary (3 to 5 sentences), ## Topics \
-(bullets, with who spoke where it is clear), ## Decisions, ## Action items \
-(who does what), each heading translated into the language of the transcript.
+- Write in the language of the transcript, headings included.
+- Markdown with these sections, in this order:
+  ## TL;DR: 2 to 3 sentences: what the meeting was about and what came out of it.
+  ## Key points: one bullet per topic, what was said and by whom where it is clear.
+  ## Decisions: what was agreed, one bullet each.
+  ## Action items: - **Owner**: task (deadline if one was said).
+  ## Open questions: what was raised but not settled, risks, blockers.
 - Leave out a section that would be empty.
-- The transcript is machine-made: read past obvious recognition errors and \
-never add anything that was not said.";
+- Be concise: facts, numbers, names and dates over general statements; skip small talk.
+- Only headings, bullets and **bold**, no tables.
+- The transcript is machine-made: read past obvious recognition errors, and never
+  add anything that was not said. If an owner or deadline is unclear, say so
+  instead of guessing.
+";
+
+/// Where the user can keep their own prompt: it replaces the default.
+pub fn prompt_file() -> PathBuf {
+    models::config_dir().join("summary-prompt.md")
+}
+
+/// The user's prompt if they wrote one, the default otherwise.
+pub fn prompt() -> String {
+    std::fs::read_to_string(prompt_file())
+        .ok()
+        .filter(|text| !text.trim().is_empty())
+        .unwrap_or_else(|| DEFAULT_PROMPT.to_owned())
+}
+
+/// Makes sure `prompt_file()` exists, starting from the default, and returns it.
+pub fn ensure_prompt_file() -> std::io::Result<PathBuf> {
+    let path = prompt_file();
+    if !path.exists() {
+        std::fs::create_dir_all(models::config_dir())?;
+        std::fs::write(&path, DEFAULT_PROMPT)?;
+    }
+    Ok(path)
+}
 
 /// Asks `agent` for a summary of `lines`. Blocking: run it off the main thread.
 pub fn generate(agent: &Agent, lines: &[Line]) -> Result<String, String> {
@@ -32,7 +67,7 @@ pub fn generate(agent: &Agent, lines: &[Line]) -> Result<String, String> {
             )
         })
         .collect();
-    let answer = agent::run(agent, PROMPT, &text)?;
+    let answer = agent::run(agent, &prompt(), &text)?;
     let answer = answer.trim();
     if answer.is_empty() {
         return Err("the agent's answer was empty".into());

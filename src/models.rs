@@ -86,13 +86,17 @@ pub fn set_override(name: &str) {
     *OVERRIDE.lock().unwrap() = Some(name.trim().to_owned());
 }
 
-pub fn config_file() -> PathBuf {
+/// `~/.config/omarchy-meeting-recorder`, or under `$XDG_CONFIG_HOME`.
+pub fn config_dir() -> PathBuf {
     std::env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
         .unwrap_or_else(|| glib::home_dir().join(".config"))
         .join(crate::APP_NAME)
-        .join("config.toml")
+}
+
+pub fn config_file() -> PathBuf {
+    config_dir().join("config.toml")
 }
 
 /// The configured model: a name from `MODELS` or a path to a model file.
