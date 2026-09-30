@@ -67,6 +67,9 @@ fn source_track(meeting_dir: &std::path::Path) -> PathBuf {
     meeting_dir.join(export::TRACKS_DIR).join("source.ogg")
 }
 
+/// Length of the `YYYYMMDDHHMM` stamp that starts every meeting folder name.
+const MEETING_STAMP_LEN: usize = 12;
+
 /// Choices in the import dialog: automatic, then a fixed number.
 const SPEAKER_CHOICES: [&str; 7] = ["Automatic", "1", "2", "3", "4", "5", "6"];
 
@@ -189,7 +192,13 @@ impl Hub {
     /// A window free to show a meeting: the one in front when it is not busy,
     /// else another free one, else a new one.
     fn free_window(self: &Rc<Self>, app: &adw::Application) -> Rc<Recorder> {
-        let free = |r: &Rc<Recorder>| matches!(r.state.get(), State::Idle | State::Done);
+        // A done window still waiting for its chapters or summary keeps its
+        // meeting on screen until they arrive.
+        let free = |r: &Rc<Recorder>| {
+            matches!(r.state.get(), State::Idle | State::Done)
+                && r.generating.borrow().is_none()
+                && r.summarizing.borrow().is_none()
+        };
         let recorders = self.recorders();
         let active = app.active_window();
         recorders
@@ -212,6 +221,11 @@ impl Hub {
             "start" => self.recording().unwrap_or_else(|| self.free_window(app)),
             _ => self.target(app),
         };
+        // A window made just for this recording is not on screen yet; without
+        // it the meeting would record in a window nobody can see.
+        if command == "start" && !r.window.is_visible() {
+            r.window.present();
+        }
         match command {
             // A name typed on the ready page is kept; from the done page
             // it starts fresh.
@@ -273,7 +287,10 @@ pub fn run(open: Option<&str>) -> glib::ExitCode {
     app.connect_activate(move |app| {
         let hub = get_hub(app);
         let first = hub.recorders().is_empty();
-        let recorder = hub.target(app);
+        // Opened again (launcher, Omarchy menu): the meeting being recorded,
+        // else a window free for the next one, so a meeting still being
+        // transcribed keeps its window and the next can start right away.
+        let recorder = hub.recording().unwrap_or_else(|| hub.free_window(app));
         // Opened again while it was finishing in the background: stay open.
         recorder.quit_when_done.set(false);
         if first && recorder.state.get() == State::Idle {
@@ -313,7 +330,9 @@ struct Recorder {
     /// In its place when there are none: opens the page on how to add them.
     add_actions_button: gtk::Button,
     summary_button: gtk::Button,
-    summarizing: Cell<bool>,
+    /// The meeting folder a summary is being written for. Tied to the meeting,
+    /// not the window: the window may show the next meeting meanwhile.
+    summarizing: RefCell<Option<PathBuf>>,
     again_button: gtk::Button,
     done_title_row: adw::EntryRow,
     done_group: adw::PreferencesGroup,
@@ -340,7 +359,8 @@ struct Recorder {
     chapters_spinner: adw::Spinner,
     /// Looked up once: the default agent, if any.
     agent: std::cell::OnceCell<Option<Agent>>,
-    generating: Cell<bool>,
+    /// The meeting folder chapters are being written for, as `summarizing`.
+    generating: RefCell<Option<PathBuf>>,
     current_line: Cell<i32>,
 
     mic: Source,
@@ -785,7 +805,7 @@ impl Recorder {
             actions_button,
             add_actions_button,
             summary_button,
-            summarizing: Cell::new(false),
+            summarizing: RefCell::default(),
             again_button,
             done_title_row,
             done_group,
@@ -806,7 +826,7 @@ impl Recorder {
             chapters_button,
             chapters_spinner,
             agent: std::cell::OnceCell::new(),
-            generating: Cell::new(false),
+            generating: RefCell::default(),
             current_line: Cell::new(-1),
             mic,
             system,
@@ -1225,7 +1245,9 @@ impl Recorder {
         }
         self.actions_button.set_menu_model(Some(&menu));
         self.actions_button.set_visible(!actions.is_empty());
-        self.add_actions_button.set_visible(actions.is_empty());
+        // Local build: no "Add actions…" invitation on the done page; the
+        // Actions menu still appears once actions are set in config.toml.
+        self.add_actions_button.set_visible(false);
     }
 
     /// Runs one of your actions on this meeting, off the main thread, and says
@@ -2195,18 +2217,28 @@ impl Recorder {
                 self.generate_summary();
             }
         }
-        if self.quit_when_done.get()
-            && let Some(app) = self.window.application()
-        {
-            // Closed while busy: now it is done, it goes. The app goes with it
-            // unless another window is still open.
+        self.close_if_finished();
+    }
+
+    /// Closes a window that was closed while busy, once nothing is left to
+    /// do: the transcript is done and its chapters and summary are saved
+    /// (they run on after the transcript and would be lost with the app).
+    /// The app goes with it unless another window is still open.
+    fn close_if_finished(&self) {
+        let busy = !matches!(self.state.get(), State::Done | State::Idle)
+            || self.generating.borrow().is_some()
+            || self.summarizing.borrow().is_some();
+        if busy || !self.quit_when_done.get() {
+            return;
+        }
+        if let Some(app) = self.window.application() {
             let others = self
                 .hub
                 .upgrade()
                 .map(|hub| {
                     hub.recorders()
                         .into_iter()
-                        .filter(|r| !Rc::ptr_eq(r, self))
+                        .filter(|r| !std::ptr::eq(Rc::as_ptr(r), self))
                         .count()
                 })
                 .unwrap_or(0);
@@ -2294,7 +2326,6 @@ impl Recorder {
         self.copy_button.set_sensitive(markdown.is_some());
         self.actions_button.set_sensitive(markdown.is_some());
         self.refresh_actions();
-        self.update_summary_button();
 
         while let Some(row) = self.transcript_list.row_at_index(0) {
             self.transcript_list.remove(&row);
@@ -2386,6 +2417,8 @@ impl Recorder {
                 .collect(),
         );
         self.show_chapters(&chapters);
+        // After the lines: whether a summary can be asked for depends on them.
+        self.update_summary_button();
         self.show_speakers();
         let meta = meta.join("  ·  ");
         self.done_meta.set_label(&meta);
@@ -2435,13 +2468,14 @@ impl Recorder {
         self.chapters_group
             .set_visible(agent.is_some() || has_chapters);
         self.chapters_button.set_visible(agent.is_some());
-        self.chapters_spinner.set_visible(self.generating.get());
+        let generating = self.in_flight(&self.generating);
+        self.chapters_spinner.set_visible(generating);
         self.chapters_button
-            .set_sensitive(!self.generating.get() && self.can_have_chapters());
+            .set_sensitive(!generating && self.can_have_chapters());
         self.chapters_button
             .set_label(if has_chapters { "Redo" } else { "Generate" });
         let description = match &agent {
-            Some(agent) if self.generating.get() => {
+            Some(agent) if generating => {
                 format!("Writing chapters with {}…", agent.name)
             }
             Some(agent) if has_chapters => format!("Made with {}", agent.name),
@@ -2458,7 +2492,7 @@ impl Recorder {
     /// Asks the default agent for chapters in the background. The meeting
     /// works the same without them; a failure only shows up in the header.
     fn generate_chapters(self: &Rc<Self>) {
-        if self.generating.get() {
+        if self.in_flight(&self.generating) {
             return;
         }
         let (Some(agent), Some(dir)) = (self.default_agent(), self.result_dir.borrow().clone())
@@ -2466,7 +2500,7 @@ impl Recorder {
             return;
         };
         let lines = self.lines.borrow().clone();
-        self.generating.set(true);
+        *self.generating.borrow_mut() = Some(dir.clone());
         self.update_chapters_header(!self.chapter_starts.borrow().is_empty());
         let this = self.clone();
         glib::spawn_future_local(async move {
@@ -2484,28 +2518,53 @@ impl Recorder {
             })
             .await
             .unwrap_or_else(|_| Err("the agent stopped unexpectedly".into()));
-            this.generating.set(false);
-            // The folder may have been renamed meanwhile (same timestamp
-            // prefix); a different meeting is left alone.
-            let prefix = |p: &std::path::Path| {
-                p.file_name()
-                    .and_then(|n| n.to_str())
-                    .map(|n| n.chars().take(12).collect::<String>())
-            };
-            let current = this.result_dir.borrow().clone();
-            let Some(dir) = current.filter(|d| prefix(d) == prefix(&dir)) else {
+            this.finish_job(&this.generating, &dir);
+            // Saved in the meeting they were made for, also when the window
+            // shows another one by now or the folder was renamed.
+            let Some(folder) = meeting_folder_now(&dir) else {
+                eprintln!("{APP_NAME}: chapters: the meeting folder is gone");
+                this.close_if_finished();
                 return;
             };
+            let shown_here = this.is_shown(&folder);
             match result {
-                Ok(list) => this.store_chapters(&dir, &list, &agent),
+                Ok(list) => this.store_chapters(&folder, &list, &agent),
                 Err(message) => {
                     eprintln!("{APP_NAME}: chapters: {message}");
-                    this.update_chapters_header(!this.chapter_starts.borrow().is_empty());
-                    this.chapters_group
-                        .set_description(Some(&format!("{} could not make chapters", agent.name)));
+                    if shown_here {
+                        this.update_chapters_header(!this.chapter_starts.borrow().is_empty());
+                        this.chapters_group.set_description(Some(&format!(
+                            "{} could not make chapters",
+                            agent.name
+                        )));
+                    }
                 }
             }
+            this.close_if_finished();
         });
+    }
+
+    /// Whether the window shows the meeting in `dir`, also after a rename
+    /// (same timestamp prefix).
+    fn is_shown(&self, dir: &std::path::Path) -> bool {
+        self.result_dir
+            .borrow()
+            .as_deref()
+            .is_some_and(|shown| meeting_stamp(shown) == meeting_stamp(dir))
+    }
+
+    /// Whether `job` (chapters or summary) is running for the meeting on screen.
+    fn in_flight(&self, job: &RefCell<Option<PathBuf>>) -> bool {
+        job.borrow().as_deref().is_some_and(|dir| self.is_shown(dir))
+    }
+
+    /// Clears `job` when it still names `dir`: a job for the next meeting,
+    /// started meanwhile, stays marked.
+    fn finish_job(&self, job: &RefCell<Option<PathBuf>>, dir: &std::path::Path) {
+        let mut job = job.borrow_mut();
+        if job.as_deref() == Some(dir) {
+            *job = None;
+        }
     }
 
     fn summary_text(&self) -> Option<String> {
@@ -2518,10 +2577,11 @@ impl Recorder {
     fn update_summary_button(&self) {
         let saved = self.summary_text().is_some();
         let agent = self.default_agent().is_some();
+        let summarizing = self.in_flight(&self.summarizing);
         self.summary_button.set_visible(saved || agent);
         self.summary_button
-            .set_sensitive(saved || (!self.summarizing.get() && self.can_have_chapters()));
-        self.summary_button.set_label(if self.summarizing.get() {
+            .set_sensitive(saved || (!summarizing && self.can_have_chapters()));
+        self.summary_button.set_label(if summarizing {
             "Summarizing…"
         } else if saved {
             "Summary"
@@ -2533,7 +2593,7 @@ impl Recorder {
     /// Asks the default agent for a summary in the background and saves it
     /// as summary.md in the meeting's folder.
     fn generate_summary(self: &Rc<Self>) {
-        if self.summarizing.get() {
+        if self.in_flight(&self.summarizing) {
             return;
         }
         let (Some(agent), Some(dir)) = (self.default_agent(), self.result_dir.borrow().clone())
@@ -2541,7 +2601,7 @@ impl Recorder {
             return;
         };
         let lines = self.lines.borrow().clone();
-        self.summarizing.set(true);
+        *self.summarizing.borrow_mut() = Some(dir.clone());
         self.update_summary_button();
         let this = self.clone();
         glib::spawn_future_local(async move {
@@ -2559,28 +2619,26 @@ impl Recorder {
             })
             .await
             .unwrap_or_else(|_| Err("the agent stopped unexpectedly".into()));
-            this.summarizing.set(false);
-            // Saved in the meeting it was made for, also when the folder was
-            // renamed meanwhile (same timestamp prefix).
-            let prefix = |p: &std::path::Path| {
-                p.file_name()
-                    .and_then(|n| n.to_str())
-                    .map(|n| n.chars().take(12).collect::<String>())
-            };
-            let current = this.result_dir.borrow().clone();
-            let target = current.filter(|d| prefix(d) == prefix(&dir));
-            match (result, target) {
-                (Ok(text), Some(dir)) => {
-                    let _ = std::fs::write(dir.join(summary::FILE), text);
-                    this.toast("Summary ready");
-                }
-                (Ok(_), None) => {}
+            this.finish_job(&this.summarizing, &dir);
+            // Saved in the meeting it was made for, also when the window shows
+            // another one by now or the folder was renamed.
+            match (result, meeting_folder_now(&dir)) {
+                (Ok(text), Some(folder)) => match std::fs::write(folder.join(summary::FILE), text) {
+                    Ok(()) if this.is_shown(&folder) => this.toast("Summary ready"),
+                    Ok(()) => this.toast(&format!(
+                        "Summary of “{}” ready",
+                        folder_title(&folder)
+                    )),
+                    Err(e) => eprintln!("{APP_NAME}: summary: could not save it: {e}"),
+                },
+                (Ok(_), None) => eprintln!("{APP_NAME}: summary: the meeting folder is gone"),
                 (Err(message), _) => {
                     eprintln!("{APP_NAME}: summary: {message}");
                     this.toast(&format!("{} could not make a summary", agent.name));
                 }
             }
             this.update_summary_button();
+            this.close_if_finished();
         });
     }
 
@@ -2674,14 +2732,30 @@ impl Recorder {
     }
 
     fn store_chapters(self: &Rc<Self>, dir: &std::path::Path, list: &[Chapter], agent: &Agent) {
-        if let Some(manifest) = self.manifest.borrow_mut().as_mut() {
+        let shown_here = self.is_shown(dir);
+        // The window's own copy of the manifest belongs to the meeting it
+        // shows; any other meeting is read from and written to its folder.
+        let mut on_disk = (!shown_here)
+            .then(|| meeting::open(dir).map(|(_, m)| m))
+            .flatten();
+        let mut in_window = self.manifest.borrow_mut();
+        let manifest = if shown_here {
+            in_window.as_mut()
+        } else {
+            on_disk.as_mut()
+        };
+        if let Some(manifest) = manifest {
             manifest.chapters = list.to_vec();
             manifest.chapters_by = Some(agent.id.clone());
             let _ = meeting::write(dir, manifest);
         }
+        drop(in_window);
         let transcript = dir.join("transcript.md");
         if let Ok(text) = std::fs::read_to_string(&transcript) {
             let _ = std::fs::write(&transcript, chapters::apply_to_markdown(&text, list));
+        }
+        if !shown_here {
+            return;
         }
         let text = std::fs::read_to_string(&transcript).ok();
         self.show_transcript(text.as_deref(), None);
@@ -3281,6 +3355,33 @@ impl Recorder {
 }
 
 /// Whether `folder` is `expected`, or `expected` with a number after it.
+/// `202609241400` of `202609241400 Weekly sync`: stays the same when the
+/// meeting is renamed.
+fn meeting_stamp(folder: &std::path::Path) -> Option<String> {
+    let name = folder.file_name()?.to_str()?;
+    Some(name.chars().take(MEETING_STAMP_LEN).collect())
+}
+
+/// Where the meeting that was in `folder` is now: the same folder, or the one
+/// it was renamed to (same stamp, same parent). None when it is gone.
+fn meeting_folder_now(folder: &std::path::Path) -> Option<PathBuf> {
+    if folder.is_dir() {
+        return Some(folder.to_path_buf());
+    }
+    let stamp = meeting_stamp(folder)?;
+    std::fs::read_dir(folder.parent()?)
+        .ok()?
+        .flatten()
+        .map(|entry| entry.path())
+        .find(|p| p.is_dir() && meeting_stamp(p).as_deref() == Some(stamp.as_str()))
+}
+
+/// `Weekly sync` of `202609241400 Weekly sync`, for a message.
+fn folder_title(folder: &std::path::Path) -> String {
+    let name = folder.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+    name.split_once(' ').map_or(name, |(_, title)| title).to_owned()
+}
+
 fn folder_is_for(folder: &std::path::Path, expected: &std::path::Path) -> bool {
     let (Some(name), Some(want)) = (
         folder.file_name().and_then(|n| n.to_str()),
@@ -3821,4 +3922,28 @@ fn meter_block(name: &str, meter: &gtk::DrawingArea) -> gtk::Box {
             .build(),
     );
     block
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_job_finds_its_meeting_after_a_rename() {
+        let root = std::env::temp_dir().join(format!("{APP_NAME}-test-{}", std::process::id()));
+        let started = root.join("202609301000 Standup");
+        let other = root.join("202609301100 Weekly");
+        std::fs::create_dir_all(&started).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        assert_eq!(meeting_folder_now(&started), Some(started.clone()));
+
+        let renamed = root.join("202609301000 Standup with Bayer");
+        std::fs::rename(&started, &renamed).unwrap();
+        assert_eq!(meeting_folder_now(&started), Some(renamed.clone()));
+        assert_eq!(folder_title(&renamed), "Standup with Bayer");
+
+        std::fs::remove_dir_all(&renamed).unwrap();
+        assert_eq!(meeting_folder_now(&started), None);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
 }

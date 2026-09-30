@@ -1,10 +1,12 @@
-# Local build for Radim's Legion: whisper.cpp compiled for this CPU (the
-# upstream release binary uses AVX-512, which the Core Ultra 9 275HX lacks),
-# the Vulkan backend on, and Czech in the language list (branch `local`).
-# Build: cargo build --release --features vulkan ; then makepkg -f here.
+# Local build for Radim's Legion (branch `local`): Czech in the language list,
+# the echo gate, summaries and the agent model from config.toml. Since 1.4.0
+# upstream builds Vulkan by default and whisper.cpp with GGML_NATIVE=OFF
+# (.cargo/config.toml), so the AVX-512 crash of the old release binary on the
+# Core Ultra 9 275HX no longer needs a special build flag.
+# Build: cargo build --release ; then makepkg -f here.
 pkgname=omarchy-meeting-recorder
-pkgver=1.1.1
-pkgrel=105
+pkgver=1.4.0
+pkgrel=101
 pkgdesc="Meeting Recorder for Omarchy (local Vulkan build with Czech)"
 arch=('x86_64')
 url="https://github.com/jankeesvw/omarchy-meeting-recorder"
