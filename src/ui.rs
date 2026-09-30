@@ -2317,11 +2317,16 @@ impl Recorder {
             let Some(r) = weak.upgrade() else { return };
             match summary::ensure_prompt_file() {
                 Ok(path) => {
-                    // The editor picked in Omarchy; the default app for
-                    // Markdown is often a viewer.
-                    let editor = std::process::Command::new("omarchy-launch-editor")
-                        .arg(&path)
-                        .spawn();
+                    // `editor = "kate"` in config.toml, else the editor picked
+                    // in Omarchy (a terminal editor by default, which not
+                    // everyone can use); the default app for Markdown is
+                    // often a viewer.
+                    let editor = match crate::models::config_value("editor") {
+                        Some(editor) => std::process::Command::new(editor).arg(&path).spawn(),
+                        None => std::process::Command::new("omarchy-launch-editor")
+                            .arg(&path)
+                            .spawn(),
+                    };
                     if let Ok(mut child) = editor {
                         std::thread::spawn(move || child.wait());
                     } else {
