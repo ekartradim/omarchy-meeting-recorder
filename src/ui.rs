@@ -160,15 +160,18 @@ impl Hub {
         self.windows.borrow().clone()
     }
 
-    /// The window that is recording, if any.
+    /// The window that is recording, if any. A window saving its audio
+    /// (Stopping) no longer holds the microphone, so it does not count: after
+    /// a long meeting the save alone takes a minute, and opening the app or
+    /// starting the next recording then must not land on that window.
     fn recording(&self) -> Option<Rc<Recorder>> {
         self.recorders()
             .into_iter()
-            .find(|r| matches!(r.state.get(), State::Recording | State::Stopping))
+            .find(|r| r.state.get() == State::Recording)
     }
 
     /// Where the bar widget and the keybindings act: the window recording,
-    /// else the one transcribing, else the one in front, else a new one.
+    /// else the one saving or transcribing, else the one in front, else a new one.
     fn target(self: &Rc<Self>, app: &adw::Application) -> Rc<Recorder> {
         let recorders = self.recorders();
         let active = app.active_window();
@@ -176,7 +179,7 @@ impl Hub {
             .or_else(|| {
                 recorders
                     .iter()
-                    .find(|r| r.state.get() == State::Transcribing)
+                    .find(|r| matches!(r.state.get(), State::Stopping | State::Transcribing))
                     .cloned()
             })
             .or_else(|| {
