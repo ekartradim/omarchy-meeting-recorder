@@ -311,10 +311,10 @@ struct Region {
     end: usize,
 }
 
-const FRAME: usize = WHISPER_RATE * 30 / 1000;
+pub const FRAME: usize = WHISPER_RATE * 30 / 1000;
 
 /// Frames of `track` with sound in them: above four times its own noise floor.
-fn active_frames(track: &[f32], frames: usize) -> Vec<bool> {
+pub fn active_frames(track: &[f32], frames: usize) -> Vec<bool> {
     let energies: Vec<f32> = track.chunks(FRAME).map(rms).collect();
     let mut active = vec![false; frames];
     if energies.is_empty() {

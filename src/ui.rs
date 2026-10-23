@@ -22,6 +22,7 @@ use crate::meeting::{self, Manifest};
 use crate::player::Player;
 use crate::summary;
 use crate::transcribe::{self, Abort, CANCELLED, Event, LANGUAGES};
+use crate::voiceprint;
 use crate::{APP_ID, APP_NAME, settings};
 
 const MIC_COLOR: (f64, f64, f64) = (0.21, 0.52, 0.89);
@@ -2034,6 +2035,7 @@ impl Recorder {
             let result = match tracks {
                 Tracks::Single(path, speakers) => transcribe::load_track(&path).and_then(|track| {
                     transcribe::transcribe_single(&track, language, speakers, &events_tx, &abort)
+                        .map(|transcript| (transcript, Vec::new()))
                 }),
                 Tracks::Raw(dir) | Tracks::Kept(dir) => {
                     let (mic_path, computer_path) = if dir.join("mic.raw").exists() {
@@ -2043,7 +2045,23 @@ impl Recorder {
                     };
                     transcribe::load_track(&mic_path).and_then(|mic| {
                         let computer = transcribe::load_track(&computer_path)?;
-                        transcribe::transcribe(&mic, &computer, language, &events_tx, &abort)
+                        let transcript =
+                            transcribe::transcribe(&mic, &computer, language, &events_tx, &abort)?;
+                        // Not knowing who is who is no reason to lose the transcript.
+                        let voices = match voiceprint::of_remote(
+                            &computer,
+                            &transcript.segments,
+                            &events_tx,
+                            &abort,
+                        ) {
+                            Ok(voices) => voices,
+                            Err(e) if e == CANCELLED => return Err(e),
+                            Err(e) => {
+                                eprintln!("{}: recognizing voices: {e}", crate::APP_NAME);
+                                Vec::new()
+                            }
+                        };
+                        Ok((transcript, voices))
                     })
                 }
             };
@@ -2084,7 +2102,7 @@ impl Recorder {
             .unwrap_or_else(|_| Err("transcription stopped unexpectedly".into()));
         *self.abort.borrow_mut() = None;
 
-        let transcript = result?;
+        let (transcript, voices) = result?;
         // The name as it is now; it may have been edited while transcribing.
         let out = self.result_dir.borrow().clone().unwrap_or(out);
         let date = glib::DateTime::from_unix_local(self.started_at.get())
@@ -2123,7 +2141,7 @@ impl Recorder {
                         .into_iter()
                         .zip(manifest.speakers.iter().cloned())
                         .collect();
-                    let names = labels
+                    let mut names: Vec<String> = labels
                         .iter()
                         .map(|label| {
                             if let Some(name) = known.get(label) {
@@ -2141,6 +2159,22 @@ impl Recorder {
                             }
                         })
                         .collect();
+                    // People named in earlier meetings get their name back
+                    // when their voice is clearly theirs; a closer call is
+                    // only offered in the speaker rows.
+                    let stamp = meeting_stamp(&out).unwrap_or_default();
+                    for guess in voiceprint::recognize(&voices, &stamp) {
+                        let unnamed = labels
+                            .iter()
+                            .position(|l| *l == guess.label)
+                            .filter(|i| names[*i] == labels[*i]);
+                        if let Some(i) = unnamed
+                            && guess.score >= voiceprint::AUTO_NAME
+                            && !names.contains(&guess.name)
+                        {
+                            names[i] = guess.name;
+                        }
+                    }
                     manifest.labels = labels;
                     manifest.speakers = names;
                 }
@@ -2163,6 +2197,19 @@ impl Recorder {
             // So is a summary of it.
             let _ = std::fs::remove_file(out.join(summary::FILE));
             let _ = meeting::write(&out, manifest);
+            if !voices.is_empty() {
+                let stamp = meeting_stamp(&out).unwrap_or_default();
+                let named: Vec<(String, String)> = manifest
+                    .default_labels()
+                    .into_iter()
+                    .zip(manifest.speakers.iter().cloned())
+                    .collect();
+                let kept = voiceprint::save(&out, &voices)
+                    .and_then(|()| voiceprint::learn(&stamp, &voices, &named));
+                if let Err(e) = kept {
+                    eprintln!("{}: keeping the voices: {e}", crate::APP_NAME);
+                }
+            }
         }
         std::fs::write(out.join("transcript.md"), markdown)
             .map_err(|e| format!("could not write the transcript: {e}"))
@@ -3148,6 +3195,13 @@ impl Recorder {
         };
         let mut rows = Vec::new();
         let labels = manifest.default_labels();
+        let guesses = match self.result_dir.borrow().as_deref() {
+            Some(dir) => voiceprint::recognize(
+                &voiceprint::load(dir),
+                &meeting_stamp(dir).unwrap_or_default(),
+            ),
+            None => Vec::new(),
+        };
         for (i, name) in manifest.speakers.iter().enumerate() {
             let side = labels.get(i).and_then(|l| meeting::side_of(l));
             let title = match (manifest.imported.is_some(), side) {
@@ -3170,6 +3224,30 @@ impl Recorder {
                 .text(name)
                 .show_apply_button(true)
                 .build();
+            // A voice that sounds like someone from an earlier meeting, but
+            // not clearly enough to name it without asking.
+            let suggestion = guesses.iter().find(|g| {
+                labels.get(i) == Some(name)
+                    && g.label == *name
+                    && !manifest.speakers.contains(&g.name)
+            });
+            if let Some(guess) = suggestion {
+                let button = gtk::Button::builder()
+                    .label(format!("{}?", guess.name))
+                    .tooltip_text(format!("Sounds like {}", guess.name))
+                    .valign(gtk::Align::Center)
+                    .css_classes(["flat"])
+                    .build();
+                let weak = Rc::downgrade(self);
+                let (entry, guessed) = (row.clone(), guess.name.clone());
+                button.connect_clicked(move |_| {
+                    entry.set_text(&guessed);
+                    if let Some(r) = weak.upgrade() {
+                        r.apply_speakers();
+                    }
+                });
+                row.add_suffix(&button);
+            }
             let weak = Rc::downgrade(self);
             row.connect_apply(move |_| {
                 if let Some(r) = weak.upgrade() {
@@ -3247,6 +3325,16 @@ impl Recorder {
         if let Some(m) = self.manifest.borrow_mut().as_mut() {
             m.speakers = names.clone();
             let _ = meeting::write(&dir, m);
+        }
+        // The names you give are what the next meetings recognize.
+        let voices = voiceprint::load(&dir);
+        if !voices.is_empty() {
+            let named: Vec<(String, String)> =
+                labels.iter().cloned().zip(names.iter().cloned()).collect();
+            let stamp = meeting_stamp(&dir).unwrap_or_default();
+            if let Err(e) = voiceprint::learn(&stamp, &voices, &named) {
+                eprintln!("{}: keeping the voices: {e}", crate::APP_NAME);
+            }
         }
         if you_changed && let Some(you) = names.first() {
             settings::save_your_name(you);
@@ -3725,7 +3813,7 @@ fn speakers_in(markdown: &str) -> Vec<String> {
 }
 
 /// `01:23` or `1:02:03` to milliseconds.
-fn clock_to_ms(clock: &str) -> i64 {
+pub fn clock_to_ms(clock: &str) -> i64 {
     clock
         .split(':')
         .filter_map(|part| part.parse::<i64>().ok())
@@ -3734,7 +3822,7 @@ fn clock_to_ms(clock: &str) -> i64 {
 }
 
 /// Splits `**[01:23] You:** text` into its time, speaker and text.
-fn parse_segment(line: &str) -> Option<(&str, &str, &str)> {
+pub fn parse_segment(line: &str) -> Option<(&str, &str, &str)> {
     let rest = line.strip_prefix("**[")?;
     let (time, rest) = rest.split_once("] ")?;
     let (speaker, text) = rest.split_once(":** ")?;

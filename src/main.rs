@@ -20,6 +20,7 @@ mod summary;
 mod theme;
 mod transcribe;
 mod ui;
+mod voiceprint;
 
 use gtk::glib;
 
@@ -53,6 +54,7 @@ fn main() -> glib::ExitCode {
         Some("transcribe-file") => {
             transcribe::cli_file(&std::env::args().skip(2).collect::<Vec<_>>())
         }
+        Some("learn-voices") => voiceprint::cli(&std::env::args().skip(2).collect::<Vec<_>>()),
         Some("diarize") => diarize::cli(&std::env::args().skip(2).collect::<Vec<_>>()),
         Some("transcribe") => transcribe::cli(&std::env::args().skip(2).collect::<Vec<_>>()),
         Some("action") => actions::cli(&std::env::args().skip(2).collect::<Vec<_>>()),
@@ -84,6 +86,9 @@ fn main() -> glib::ExitCode {
             println!("  action        run one of your actions on a meeting folder");
             println!(
                 "  new-window    open another window, for a second meeting (Ctrl+N in the app)"
+            );
+            println!(
+                "  learn-voices  learn the voices of the people named in earlier meetings"
             );
             glib::ExitCode::SUCCESS
         }
