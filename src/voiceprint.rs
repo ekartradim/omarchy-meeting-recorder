@@ -266,7 +266,7 @@ pub fn learn(meeting: &str, voices: &[Voice], names: &[(String, String)]) -> Res
         let Some((_, name)) = names.iter().find(|(label, _)| *label == voice.label) else {
             continue;
         };
-        if crate::meeting::side_of(name).is_some() {
+        if !is_person(name) {
             continue;
         }
         gallery.push((
@@ -350,7 +350,29 @@ fn read_gallery() -> Vec<(String, String, String, Vec<f32>)> {
                 floats(&v["print"])?,
             ))
         })
+        // Entries learned before names were checked this way drop out here,
+        // and with them from the file the next time anything is learned.
+        .filter(|(_, _, name, _)| is_person(name))
         .collect()
+}
+
+/// Whether a speaker's name is someone's, not a default label. People type
+/// "remote 2" by hand as often as the app writes "Remote 2", so case and
+/// spacing don't decide it; learning a label as a person would later name
+/// strangers after it.
+fn is_person(name: &str) -> bool {
+    let words: Vec<&str> = name.split_whitespace().collect();
+    let is_side = |word: &str| {
+        [crate::meeting::DEFAULT_YOU, crate::meeting::DEFAULT_REMOTE]
+            .iter()
+            .any(|side| word.eq_ignore_ascii_case(side))
+    };
+    match words.as_slice() {
+        [] => false,
+        [side] => !is_side(side),
+        [side, n] => !(is_side(side) && n.parse::<usize>().is_ok()),
+        _ => true,
+    }
 }
 
 fn floats(value: &Value) -> Option<Vec<f32>> {
@@ -527,7 +549,7 @@ pub fn cli(args: &[String]) -> gtk::glib::ExitCode {
             .filter(|(name, label)| {
                 crate::meeting::side_of(label)
                     .is_some_and(|(side, _)| side == crate::meeting::DEFAULT_REMOTE)
-                    && crate::meeting::side_of(name).is_none()
+                    && is_person(name)
             })
             .map(|(name, label)| (label.clone(), name.clone()))
             .collect();
@@ -630,6 +652,16 @@ mod tests {
         let gallery = vec![entry("202610010900", "Petr", &[1.0, 0.0])];
         let guesses = best_names(&[voice("Remote", &[0.3, 1.0])], gallery, "202610230900");
         assert!(guesses.is_empty());
+    }
+
+    #[test]
+    fn default_labels_are_no_one_whatever_their_case() {
+        for label in ["Remote", "remote 2", "REMOTE  3", "you", " ", ""] {
+            assert!(!is_person(label), "{label:?}");
+        }
+        for name in ["Jan Kelbl", "Remote Team", "Youshrin Yearoo", "Kristián"] {
+            assert!(is_person(name), "{name:?}");
+        }
     }
 
     #[test]
