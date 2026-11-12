@@ -2156,7 +2156,18 @@ impl Recorder {
                                 return name.clone();
                             }
                             match meeting::side_of(label) {
-                                // The first voice on the mic is you.
+                                // The first or only voice on the mic is you. An
+                                // earlier transcript that kept none of your lines
+                                // left no name for the mic, so fall back to the
+                                // name from settings rather than a Room number.
+                                Some((side, 0 | 1)) if side == meeting::DEFAULT_YOU => known
+                                    .get(side)
+                                    .cloned()
+                                    .or_else(|| {
+                                        Some(settings::load_your_name())
+                                            .filter(|name| !name.is_empty())
+                                    })
+                                    .unwrap_or_else(|| label.clone()),
                                 Some((side, 1)) => {
                                     known.get(side).cloned().unwrap_or_else(|| label.clone())
                                 }
