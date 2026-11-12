@@ -2197,18 +2197,17 @@ impl Recorder {
             // So is a summary of it.
             let _ = std::fs::remove_file(out.join(summary::FILE));
             let _ = meeting::write(&out, manifest);
-            if !voices.is_empty() {
-                let stamp = meeting_stamp(&out).unwrap_or_default();
-                let named: Vec<(String, String)> = manifest
-                    .default_labels()
-                    .into_iter()
-                    .zip(manifest.speakers.iter().cloned())
-                    .collect();
-                let kept = voiceprint::save(&out, &voices)
-                    .and_then(|()| voiceprint::learn(&stamp, &voices, &named));
-                if let Err(e) = kept {
-                    eprintln!("{}: keeping the voices: {e}", crate::APP_NAME);
-                }
+            // Names given here are guesses until you confirm them; and a
+            // meeting transcribed again may give its labels to other people.
+            let stamp = meeting_stamp(&out).unwrap_or_default();
+            let kept = if voices.is_empty() {
+                Ok(())
+            } else {
+                voiceprint::save(&out, &voices)
+            }
+            .and_then(|()| voiceprint::forget(&stamp, None));
+            if let Err(e) = kept {
+                eprintln!("{}: keeping the voices: {e}", crate::APP_NAME);
             }
         }
         std::fs::write(out.join("transcript.md"), markdown)
@@ -3243,7 +3242,7 @@ impl Recorder {
                 button.connect_clicked(move |_| {
                     entry.set_text(&guessed);
                     if let Some(r) = weak.upgrade() {
-                        r.apply_speakers();
+                        r.apply_speakers(Some(i));
                     }
                 });
                 row.add_suffix(&button);
@@ -3251,7 +3250,7 @@ impl Recorder {
             let weak = Rc::downgrade(self);
             row.connect_apply(move |_| {
                 if let Some(r) = weak.upgrade() {
-                    r.apply_speakers();
+                    r.apply_speakers(Some(i));
                 }
             });
             let focus = gtk::EventControllerFocus::new();
@@ -3259,7 +3258,7 @@ impl Recorder {
             focus.connect_leave(move |_| {
                 if let Some(r) = weak.upgrade() {
                     // Deferred: saving rebuilds these rows.
-                    glib::idle_add_local_once(move || r.apply_speakers());
+                    glib::idle_add_local_once(move || r.apply_speakers(None));
                 }
             });
             row.add_controller(focus);
@@ -3270,8 +3269,10 @@ impl Recorder {
     }
 
     /// Renames the speakers in transcript.md and the manifest. Your own name is
-    /// also remembered for the next recordings.
-    fn apply_speakers(self: &Rc<Self>) {
+    /// also remembered for the next recordings. `confirmed` is the row whose
+    /// name was confirmed (its checkmark, Enter, or a suggestion), the only
+    /// one whose voice the next meetings learn.
+    fn apply_speakers(self: &Rc<Self>, confirmed: Option<usize>) {
         if self.state.get() != State::Done {
             return;
         }
@@ -3299,7 +3300,7 @@ impl Recorder {
                 }
             })
             .collect();
-        if names.is_empty() || names == manifest.speakers {
+        if names.is_empty() || (names == manifest.speakers && confirmed.is_none()) {
             return;
         }
         let mut unique = names.clone();
@@ -3326,13 +3327,23 @@ impl Recorder {
             m.speakers = names.clone();
             let _ = meeting::write(&dir, m);
         }
-        // The names you give are what the next meetings recognize.
+        // The names you confirm are what the next meetings recognize; a
+        // speaker renamed in passing is no longer known as anyone.
         let voices = voiceprint::load(&dir);
-        if !voices.is_empty() {
-            let named: Vec<(String, String)> =
-                labels.iter().cloned().zip(names.iter().cloned()).collect();
-            let stamp = meeting_stamp(&dir).unwrap_or_default();
-            if let Err(e) = voiceprint::learn(&stamp, &voices, &named) {
+        let stamp = meeting_stamp(&dir).unwrap_or_default();
+        let mut remembered = false;
+        for (i, label) in labels.iter().enumerate().filter(|_| !voices.is_empty()) {
+            let renamed = manifest.speakers.get(i) != names.get(i);
+            let kept = match (confirmed == Some(i), names.get(i)) {
+                (true, Some(name)) => {
+                    remembered =
+                        voiceprint::is_person(name) && voices.iter().any(|v| v.label == *label);
+                    voiceprint::confirm(&stamp, &voices, label, name)
+                }
+                _ if renamed => voiceprint::forget(&stamp, Some(label)),
+                _ => Ok(()),
+            };
+            if let Err(e) = kept {
                 eprintln!("{}: keeping the voices: {e}", crate::APP_NAME);
             }
         }
@@ -3341,7 +3352,11 @@ impl Recorder {
         }
         let text = std::fs::read_to_string(&transcript).ok();
         self.redraw_transcript(text.as_deref().unwrap_or(""));
-        self.toast("Saved");
+        self.toast(if remembered {
+            "Saved; the voice will be recognized next time"
+        } else {
+            "Saved"
+        });
     }
 
     /// Renames the meeting folder after the name and rewrites the transcript heading.

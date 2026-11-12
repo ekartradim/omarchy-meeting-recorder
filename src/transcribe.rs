@@ -1659,7 +1659,7 @@ mod tests {
         const SECOND: usize = WHISPER_RATE;
         // Remote speech the whole time; it leaks into the mic 26 dB down and
         // ~30 ms late. You speak only in the middle second, clearly louder.
-        let tone = |i: usize, freq: f32| (i as f32 * freq / WHISPER_RATE as f32 * 6.283).sin();
+        let tone = |i: usize, freq: f32| (i as f32 * freq / WHISPER_RATE as f32 * std::f32::consts::TAU).sin();
         // Syllables: 150 ms of sound, 100 ms of pause.
         let syllable = |i: usize| if i % 4000 < 2400 { 1.0 } else { 0.0 };
         let computer: Vec<f32> = (0..3 * SECOND).map(|i| 0.2 * syllable(i) * tone(i, 220.0)).collect();

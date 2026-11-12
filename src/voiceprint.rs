@@ -276,6 +276,48 @@ pub fn learn(meeting: &str, voices: &[Voice], names: &[(String, String)]) -> Res
             voice.print.clone(),
         ));
     }
+    write_gallery(&gallery)
+}
+
+/// Remembers the speaker with `label` in `meeting` as `name`, in place of
+/// whatever that speaker was remembered as before. Only a name you confirm
+/// gets here: a first name typed while looking up the surname, or a guess
+/// that was never checked, would otherwise teach the next meetings wrong.
+pub fn confirm(meeting: &str, voices: &[Voice], label: &str, name: &str) -> Result<(), String> {
+    let mut gallery: Vec<(String, String, String, Vec<f32>)> = read_gallery()
+        .into_iter()
+        .filter(|(m, l, _, _)| !(m == meeting && l == label))
+        .collect();
+    if let Some(voice) = voices.iter().find(|v| v.label == label)
+        && is_person(name)
+    {
+        gallery.push((
+            meeting.to_owned(),
+            label.to_owned(),
+            name.to_owned(),
+            voice.print.clone(),
+        ));
+    }
+    write_gallery(&gallery)
+}
+
+/// Forgets who the speaker with `label` in `meeting` was, or everyone in it
+/// for `None`: a speaker renamed without confirming, or a meeting transcribed
+/// again, whose labels may now belong to other people.
+pub fn forget(meeting: &str, label: Option<&str>) -> Result<(), String> {
+    let gallery: Vec<(String, String, String, Vec<f32>)> = read_gallery();
+    let kept: Vec<(String, String, String, Vec<f32>)> = gallery
+        .iter()
+        .filter(|(m, l, _, _)| !(m == meeting && label.is_none_or(|label| l == label)))
+        .cloned()
+        .collect();
+    if kept.len() == gallery.len() {
+        return Ok(());
+    }
+    write_gallery(&kept)
+}
+
+fn write_gallery(gallery: &[(String, String, String, Vec<f32>)]) -> Result<(), String> {
     let list: Vec<Value> = gallery
         .iter()
         .map(|(m, label, name, print)| json!({ "meeting": m, "label": label, "name": name, "print": print }))
@@ -360,7 +402,7 @@ fn read_gallery() -> Vec<(String, String, String, Vec<f32>)> {
 /// "remote 2" by hand as often as the app writes "Remote 2", so case and
 /// spacing don't decide it; learning a label as a person would later name
 /// strangers after it.
-fn is_person(name: &str) -> bool {
+pub fn is_person(name: &str) -> bool {
     let words: Vec<&str> = name.split_whitespace().collect();
     let is_side = |word: &str| {
         [crate::meeting::DEFAULT_YOU, crate::meeting::DEFAULT_REMOTE]
