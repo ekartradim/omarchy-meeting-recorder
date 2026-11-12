@@ -229,20 +229,23 @@ fn soft_clip(x: f32) -> f32 {
     }
 }
 
+/// The gain that brings a track to a common speaking level; 1 for a track
+/// that is only noise, which is left as it is rather than boosted.
+fn speaking_gain(track: &[f32]) -> f32 {
+    const TARGET: f32 = 0.1;
+    let level = active_level(track);
+    if is_silent(track) || level < 0.003 {
+        1.0
+    } else {
+        (TARGET / level).clamp(0.25, 8.0)
+    }
+}
+
 /// Mixes the two tracks for whisper. Each is brought to a similar speaking
 /// level first, so a quiet mic is not drowned by loud computer audio; a track
 /// that is only noise is left as it is rather than boosted.
 fn mix(mic: &[f32], computer: &[f32]) -> Vec<f32> {
-    const TARGET: f32 = 0.1;
-    let gain = |track: &[f32]| {
-        let level = active_level(track);
-        if is_silent(track) || level < 0.003 {
-            1.0
-        } else {
-            (TARGET / level).clamp(0.25, 8.0)
-        }
-    };
-    let (mic_gain, computer_gain) = (gain(mic), gain(computer));
+    let (mic_gain, computer_gain) = (speaking_gain(mic), speaking_gain(computer));
     (0..mic.len().max(computer.len()))
         .map(|i| {
             let m = mic.get(i).copied().unwrap_or(0.0) * mic_gain;
@@ -348,7 +351,8 @@ fn speech_regions(tracks: &[&[f32]], len: usize) -> Vec<Region> {
 }
 
 /// The parts of the mic with your own voice in them, and per 30 ms frame
-/// whether it is your voice (not the other side leaking in).
+/// whether it is your voice (not the other side leaking in) and whether
+/// anyone is heard at all.
 ///
 /// Through speakers, or headphones next to the mic, the other side leaks into
 /// the mic a little delayed and at a level fixed by the room and the volume:
@@ -363,7 +367,7 @@ fn speech_regions(tracks: &[&[f32]], len: usize) -> Vec<Region> {
 /// threshold, and half of the other side's sentences came out as yours.
 /// Runs shorter than a few frames are dropped, so the gaps between their words
 /// do not let the echo through either.
-fn own_speech_regions(mic: &[f32], computer: &[f32]) -> (Vec<Region>, Vec<bool>) {
+fn own_speech_regions(mic: &[f32], computer: &[f32]) -> (Vec<Region>, Vec<bool>, Vec<bool>) {
     // Echo trails behind the original by ~30 ms (buffers plus air); ±90 ms
     // covers that and the drift between the two captures over an hour.
     const AROUND: usize = 3;
@@ -394,7 +398,14 @@ fn own_speech_regions(mic: &[f32], computer: &[f32]) -> (Vec<Region>, Vec<bool>)
     let echo: Vec<bool> = (0..frames)
         .map(|i| other_talks[i] && own[i] < loudest_other[i] * echo_gain * ECHO_MARGIN)
         .collect();
-    let mut active = active_frames(mic, frames);
+    // Whether there is speech at all is judged at speaking level: the floor
+    // of active_frames is absolute (about -54 dBFS), and a mic turned down
+    // (40 % puts speech around -45 dBFS) lost its quieter syllables under it,
+    // so whole lines of yours fell short of OWN_SHARE and were dropped. The
+    // echo test above is a ratio and does not care about the level.
+    let mic_gain = speaking_gain(mic);
+    let levelled: Vec<f32> = mic.iter().map(|s| s * mic_gain).collect();
+    let mut active = active_frames(&levelled, frames);
     for (a, is_echo) in active.iter_mut().zip(&echo) {
         if *is_echo {
             *a = false;
@@ -415,7 +426,8 @@ fn own_speech_regions(mic: &[f32], computer: &[f32]) -> (Vec<Region>, Vec<bool>)
             active[start..i].iter_mut().for_each(|a| *a = false);
         }
     }
-    (regions_from(&active, mic.len()), active)
+    let heard: Vec<bool> = (0..frames).map(|i| active[i] || other_talks[i]).collect();
+    (regions_from(&active, mic.len()), active, heard)
 }
 
 fn regions_from(active: &[bool], len: usize) -> Vec<Region> {
@@ -580,7 +592,7 @@ pub fn transcribe(
     // Each side goes through whisper on its own: whisper follows one voice at
     // a time, so two people talking at once, or a song under someone, would
     // otherwise lose the quieter one. The side of a line is then its track.
-    let (mic_regions, own_frames) = own_speech_regions(mic, computer);
+    let (mic_regions, own_frames, heard_frames) = own_speech_regions(mic, computer);
     let (mic, computer) = (mix(mic, &[]), mix(computer, &[]));
     let computer_regions = speech_regions(&[&computer], computer.len());
     if mic_regions.is_empty() && computer_regions.is_empty() {
@@ -639,10 +651,13 @@ pub fn transcribe(
     // Padding and merged gaps still hand whisper stretches of leaked echo
     // inside your regions, and it writes them down as yours. Muting those
     // stretches made it worse (whisper invents text around the holes), so the
-    // whole audio goes in and a line of yours is kept only when enough of it
-    // is your own voice rather than the leak. Measured on a real hour-long
-    // call: your lines scored 0.86-1.00, leaked ones mostly under 0.3 and
-    // never above 0.8 (a loud leak sometimes tops the margin for a word).
+    // whole audio goes in and a line of yours is kept only when enough of what
+    // is heard in it is your own voice rather than the leak. Silence counts
+    // for neither: whisper's lines run over the pauses around them, and with
+    // the pauses counted against you, half of your real lines in a call with
+    // a quiet mic came out under the bar. Measured on a real hour-long call:
+    // your lines scored 0.86-1.00, leaked ones mostly under 0.3 and never
+    // above 0.8 (a loud leak sometimes tops the margin for a word).
     const OWN_SHARE: f32 = 0.8;
     let debug = std::env::var_os("MEETING_RECORDER_DEBUG").is_some();
     segments.retain(|s| {
@@ -651,8 +666,10 @@ pub fn transcribe(
         }
         let first = ms_to_sample(s.start_ms) / FRAME;
         let last = (ms_to_sample(s.end_ms) / FRAME).min(own_frames.len());
-        let span = own_frames.get(first..last).unwrap_or(&[]);
-        let share = span.iter().filter(|o| **o).count() as f32 / span.len().max(1) as f32;
+        let own = own_frames.get(first..last).unwrap_or(&[]);
+        let heard = heard_frames.get(first..last).unwrap_or(&[]);
+        let share = own.iter().filter(|o| **o).count() as f32
+            / heard.iter().filter(|h| **h).count().max(1) as f32;
         if debug {
             eprintln!("  own share {share:.2} {}: {}", s.start_ms / 1000, s.text);
         }
@@ -1671,7 +1688,7 @@ mod tests {
                 leak + you
             })
             .collect();
-        let (regions, own) = own_speech_regions(&mic, &computer);
+        let (regions, own, _) = own_speech_regions(&mic, &computer);
         assert_eq!(regions.len(), 1);
         let (start, end) = (regions[0].onset, regions[0].end);
         assert!(start >= SECOND - FRAME && end <= 2 * SECOND + WHISPER_RATE / 2);
