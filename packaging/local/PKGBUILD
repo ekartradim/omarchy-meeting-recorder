@@ -6,7 +6,7 @@
 # Build: cargo build --release ; then makepkg -f here.
 pkgname=omarchy-meeting-recorder
 pkgver=1.4.0
-pkgrel=105
+pkgrel=106
 pkgdesc="Meeting Recorder for Omarchy (local Vulkan build with Czech)"
 arch=('x86_64')
 url="https://github.com/jankeesvw/omarchy-meeting-recorder"
