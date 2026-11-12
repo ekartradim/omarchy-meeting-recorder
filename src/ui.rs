@@ -2031,6 +2031,7 @@ impl Recorder {
         *self.abort.borrow_mut() = Some(abort.clone());
         let (events_tx, events_rx) = async_channel::unbounded::<Event>();
         let (done_tx, done_rx) = async_channel::bounded(1);
+        let stamp = meeting_stamp(&out).unwrap_or_default();
         std::thread::spawn(move || {
             let result = match tracks {
                 Tracks::Single(path, speakers) => transcribe::load_track(&path).and_then(|track| {
@@ -2045,23 +2046,30 @@ impl Recorder {
                     };
                     transcribe::load_track(&mic_path).and_then(|mic| {
                         let computer = transcribe::load_track(&computer_path)?;
-                        let transcript =
+                        let mut transcript =
                             transcribe::transcribe(&mic, &computer, language, &events_tx, &abort)?;
                         // Not knowing who is who is no reason to lose the transcript.
-                        let voices = match voiceprint::of_remote(
+                        let remote = match voiceprint::of_remote(
                             &computer,
                             &transcript.segments,
+                            &stamp,
                             &events_tx,
                             &abort,
                         ) {
-                            Ok(voices) => voices,
+                            Ok(remote) => remote,
                             Err(e) if e == CANCELLED => return Err(e),
                             Err(e) => {
                                 eprintln!("{}: recognizing voices: {e}", crate::APP_NAME);
-                                Vec::new()
+                                voiceprint::Remote {
+                                    voices: Vec::new(),
+                                    moves: Vec::new(),
+                                }
                             }
                         };
-                        Ok((transcript, voices))
+                        for (i, label) in remote.moves {
+                            transcript.segments[i].speaker = label;
+                        }
+                        Ok((transcript, remote.voices))
                     })
                 }
             };

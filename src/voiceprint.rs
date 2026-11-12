@@ -48,6 +48,10 @@ const PRIVATE: u32 = 0o600;
 pub const AUTO_NAME: f32 = 0.6;
 /// From here on a name is offered for a speaker that has none.
 pub const SUGGEST_FROM: f32 = 0.5;
+/// A paragraph this much like someone named in other meetings may be theirs...
+const MOVE_FROM: f32 = 0.7;
+/// ...when it is less than this like the rest of its speaker.
+const STRAY_BELOW: f32 = 0.45;
 /// A person's print is the average over their latest meetings, so a voice
 /// that changes slowly (another headset, another room) is followed.
 const MEETINGS_PER_PERSON: usize = 20;
@@ -88,25 +92,44 @@ pub struct Guess {
     pub score: f32,
 }
 
+/// What the computer audio of a recording says about who spoke when.
+pub struct Remote {
+    /// A print for every speaker on the computer audio, made after `moves`.
+    pub voices: Vec<Voice>,
+    /// Paragraphs (indexes into the segments) the diarization gave to the
+    /// wrong speaker, with the label they belong to.
+    pub moves: Vec<(usize, String)>,
+}
+
 /// The prints of the speakers on the computer audio of a recording, from the
-/// stretches the transcript gives each of them. Downloads the model first
-/// when needed (about 30 MB).
+/// stretches the transcript gives each of them, and the paragraphs that sound
+/// like someone else. The diarization model now and then merges a person into
+/// another speaker; their paragraphs still sound like them, so a paragraph
+/// that clearly matches someone named in other meetings than `meeting`, while
+/// hardly sounding like the rest of its speaker, goes to that person: the
+/// speaker recognized as them, or a new one. Downloads the model first when
+/// needed (about 30 MB).
 pub fn of_remote(
     computer: &[f32],
     segments: &[Segment],
+    meeting: &str,
     events: &Events,
     abort: &Abort,
-) -> Result<Vec<Voice>, String> {
-    let spans: Vec<(String, i64, i64)> = segments
+) -> Result<Remote, String> {
+    let mut spans: Vec<(usize, String, i64, i64)> = segments
         .iter()
-        .filter(|s| {
+        .enumerate()
+        .filter(|(_, s)| {
             crate::meeting::side_of(&s.speaker)
                 .is_some_and(|(side, _)| side == crate::meeting::DEFAULT_REMOTE)
         })
-        .map(|s| (s.speaker.clone(), s.start_ms, s.end_ms))
+        .map(|(i, s)| (i, s.speaker.clone(), s.start_ms, s.end_ms))
         .collect();
     if spans.is_empty() {
-        return Ok(Vec::new());
+        return Ok(Remote {
+            voices: Vec::new(),
+            moves: Vec::new(),
+        });
     }
     let model_path = crate::transcribe::models_dir().join(MODEL_FILE);
     let have_model = std::fs::metadata(&model_path).is_ok_and(|m| m.len() >= MODEL_MIN_BYTES);
@@ -131,27 +154,100 @@ pub fn of_remote(
     // Only the parts with sound in them: a paragraph also holds its pauses.
     let frame = crate::transcribe::FRAME;
     let active = crate::transcribe::active_frames(computer, computer.len().div_ceil(frame));
-    let mut labels: Vec<&str> = Vec::new();
-    for (label, _, _) in &spans {
-        if !labels.contains(&label.as_str()) {
-            labels.push(label);
+    let audio = Speech {
+        computer,
+        active: &active,
+        fbank: Fbank::new(),
+    };
+    let voices = audio.voices(&mut session, &spans, abort)?;
+    let mut paragraphs: Vec<(usize, String, Vec<f32>)> = Vec::new();
+    for (i, label, start_ms, end_ms) in &spans {
+        let speech = audio.of(&[(*start_ms, *end_ms)]);
+        if speech.len() >= MIN_CHUNK_SECS * WHISPER_RATE {
+            paragraphs.push((
+                *i,
+                label.clone(),
+                audio.print(&mut session, &speech, abort)?,
+            ));
         }
     }
-    let fbank = Fbank::new();
-    let mut voices = Vec::new();
-    for label in labels {
+    let moves = strays(&voices, &paragraphs, read_gallery(), meeting);
+    if moves.is_empty() {
+        return Ok(Remote { voices, moves });
+    }
+    for (i, label) in &moves {
+        if let Some(span) = spans.iter_mut().find(|(j, _, _, _)| j == i) {
+            span.1 = label.clone();
+        }
+    }
+    let voices = audio.voices(&mut session, &spans, abort)?;
+    Ok(Remote { voices, moves })
+}
+
+/// The speech of a recording's computer audio, and prints made of it.
+struct Speech<'a> {
+    computer: &'a [f32],
+    active: &'a [bool],
+    fbank: Fbank,
+}
+
+impl Speech<'_> {
+    /// The samples with sound in them within the (start, end) ms ranges.
+    fn of(&self, ranges: &[(i64, i64)]) -> Vec<f32> {
+        let frame = crate::transcribe::FRAME;
         let mut speech: Vec<f32> = Vec::new();
-        for (_, start_ms, end_ms) in spans.iter().filter(|(l, _, _)| l == label) {
+        for (start_ms, end_ms) in ranges {
             let first = (*start_ms).max(0) as usize * WHISPER_RATE / 1000 / frame;
-            let last = ((*end_ms).max(0) as usize * WHISPER_RATE / 1000 / frame).min(active.len());
-            for f in (first..last).filter(|f| active[*f]) {
-                speech
-                    .extend_from_slice(&computer[f * frame..((f + 1) * frame).min(computer.len())]);
+            let last =
+                ((*end_ms).max(0) as usize * WHISPER_RATE / 1000 / frame).min(self.active.len());
+            for f in (first..last).filter(|f| self.active[*f]) {
+                speech.extend_from_slice(
+                    &self.computer[f * frame..((f + 1) * frame).min(self.computer.len())],
+                );
             }
         }
-        if speech.len() < MIN_SPEECH_SECS * WHISPER_RATE {
-            continue;
+        speech
+    }
+
+    /// A print per label of `spans` (segment, label, start, end) with enough speech.
+    fn voices(
+        &self,
+        session: &mut Session,
+        spans: &[(usize, String, i64, i64)],
+        abort: &Abort,
+    ) -> Result<Vec<Voice>, String> {
+        let mut labels: Vec<&str> = Vec::new();
+        for (_, label, _, _) in spans {
+            if !labels.contains(&label.as_str()) {
+                labels.push(label);
+            }
         }
+        let mut voices = Vec::new();
+        for label in labels {
+            let ranges: Vec<(i64, i64)> = spans
+                .iter()
+                .filter(|(_, l, _, _)| l == label)
+                .map(|(_, _, start, end)| (*start, *end))
+                .collect();
+            let speech = self.of(&ranges);
+            if speech.len() < MIN_SPEECH_SECS * WHISPER_RATE {
+                continue;
+            }
+            voices.push(Voice {
+                label: label.to_owned(),
+                print: self.print(session, &speech, abort)?,
+            });
+        }
+        Ok(voices)
+    }
+
+    /// The print of `speech`: the mean of the prints of its chunks.
+    fn print(
+        &self,
+        session: &mut Session,
+        speech: &[f32],
+        abort: &Abort,
+    ) -> Result<Vec<f32>, String> {
         let chunk = CHUNK_SECS * WHISPER_RATE;
         let mut chunks: Vec<&[f32]> = speech
             .chunks(chunk)
@@ -169,7 +265,7 @@ pub fn of_remote(
             if abort.load(Ordering::Relaxed) {
                 return Err(CANCELLED.into());
             }
-            let (frames, features) = fbank.features(samples);
+            let (frames, features) = self.fbank.features(samples);
             let outputs = session
                 .run(ort::inputs![
                     "x" => Tensor::from_array(([1usize, frames, MELS], features)).map_err(ort_error)?,
@@ -185,27 +281,94 @@ pub fn of_remote(
                 sum.iter_mut().zip(&embedding).for_each(|(s, e)| *s += e);
             }
         }
-        voices.push(Voice {
-            label: label.to_owned(),
-            print: normalized(sum),
-        });
+        Ok(normalized(sum))
     }
-    Ok(voices)
+}
+
+/// The paragraphs (segment, label, print) that belong to another speaker
+/// than their own, and the label they belong to: the speaker recognized as
+/// the person they sound like, or a new label for that person, one per
+/// person. Measured on the named meetings, a paragraph scores 0.58 or more
+/// against its own speaker in 99 of 100 cases, and a merged-in person scores
+/// 0.75 or more against their earlier meetings.
+fn strays(
+    voices: &[Voice],
+    paragraphs: &[(usize, String, Vec<f32>)],
+    gallery: Vec<(String, String, String, Vec<f32>)>,
+    meeting: &str,
+) -> Vec<(usize, String)> {
+    let people = centres(gallery, meeting);
+    let named: Vec<Guess> = best_names(voices, &people)
+        .into_iter()
+        .filter(|g| g.score >= AUTO_NAME)
+        .collect();
+    let mut next = voices
+        .iter()
+        .map(|v| v.label.as_str())
+        .chain(paragraphs.iter().map(|(_, label, _)| label.as_str()))
+        .filter_map(|label| crate::meeting::side_of(label).map(|(_, n)| n))
+        .max()
+        .unwrap_or(0)
+        .max(1)
+        + 1;
+    let mut new_labels: Vec<(String, String)> = Vec::new();
+    let mut moves = Vec::new();
+    for (i, label, print) in paragraphs {
+        let Some(own) = voices.iter().find(|v| v.label == *label) else {
+            continue;
+        };
+        if dot(print, &own.print) >= STRAY_BELOW {
+            continue;
+        }
+        let Some((name, score)) = people
+            .iter()
+            .map(|(name, centre)| (name, dot(print, centre)))
+            .max_by(|a, b| a.1.total_cmp(&b.1))
+        else {
+            continue;
+        };
+        let already_theirs = named.iter().any(|g| g.label == *label && g.name == *name);
+        if score < MOVE_FROM || already_theirs {
+            continue;
+        }
+        let known = named
+            .iter()
+            .find(|g| g.name == *name)
+            .map(|g| g.label.clone())
+            .or_else(|| {
+                new_labels
+                    .iter()
+                    .find(|(n, _)| n == name)
+                    .map(|(_, l)| l.clone())
+            });
+        let target = known.unwrap_or_else(|| {
+            let new = format!("{} {next}", crate::meeting::DEFAULT_REMOTE);
+            next += 1;
+            new_labels.push((name.clone(), new.clone()));
+            new
+        });
+        moves.push((*i, target));
+    }
+    moves
+}
+
+fn dot(a: &[f32], b: &[f32]) -> f32 {
+    a.iter().zip(b).map(|(x, y)| x * y).sum()
 }
 
 /// The best name for each voice among the people named in other meetings
 /// than `meeting` (its 12-digit stamp), from `SUGGEST_FROM` up. Each name
 /// goes to one voice at most: the one that sounds most like it.
 pub fn recognize(voices: &[Voice], meeting: &str) -> Vec<Guess> {
-    best_names(voices, read_gallery(), meeting)
+    best_names(voices, &centres(read_gallery(), meeting))
 }
 
-/// `recognize` over the gallery entries (meeting, label, name, print).
-fn best_names(
-    voices: &[Voice],
+/// A print per person among the gallery entries (meeting, label, name, print)
+/// of other meetings than `meeting`, from their latest meetings.
+fn centres(
     gallery: Vec<(String, String, String, Vec<f32>)>,
     meeting: &str,
-) -> Vec<Guess> {
+) -> Vec<(String, Vec<f32>)> {
     let mut entries: Vec<(String, String, Vec<f32>)> = gallery
         .into_iter()
         .filter(|(m, _, _, _)| m != meeting)
@@ -223,14 +386,18 @@ fn best_names(
             None => people.push((name, print, 1)),
         }
     }
-    let centres: Vec<(String, Vec<f32>)> = people
+    people
         .into_iter()
         .map(|(name, sum, _)| (name, normalized(sum)))
-        .collect();
+        .collect()
+}
+
+/// The best person of `centres` for each voice, from `SUGGEST_FROM` up.
+fn best_names(voices: &[Voice], centres: &[(String, Vec<f32>)]) -> Vec<Guess> {
     let mut pairs: Vec<Guess> = Vec::new();
     for voice in voices {
-        for (name, centre) in &centres {
-            let score: f32 = voice.print.iter().zip(centre).map(|(a, b)| a * b).sum();
+        for (name, centre) in centres {
+            let score = dot(&voice.print, centre);
             if score >= SUGGEST_FROM {
                 pairs.push(Guess {
                     label: voice.label.clone(),
@@ -621,7 +788,8 @@ pub fn cli(args: &[String]) -> gtk::glib::ExitCode {
         let kept = load(&folder);
         let result = if kept.is_empty() {
             crate::transcribe::load_track(&computer_track)
-                .and_then(|computer| of_remote(&computer, &segments, &events, &abort))
+                .and_then(|computer| of_remote(&computer, &segments, &stamp, &events, &abort))
+                .map(|remote| remote.voices)
                 .and_then(|voices| save(&folder, &voices).map(|_| voices))
         } else {
             Ok(kept)
@@ -672,7 +840,7 @@ mod tests {
             voice("Remote 1", &[0.8, 0.6, 0.0]),
             voice("Remote 2", &[0.95, 0.0, 0.3]),
         ];
-        let guesses = best_names(&voices, gallery, "202610230900");
+        let guesses = best_names(&voices, &centres(gallery, "202610230900"));
         assert_eq!(guesses.len(), 1);
         assert_eq!(guesses[0].label, "Remote 2");
         assert_eq!(guesses[0].name, "Petr");
@@ -685,15 +853,70 @@ mod tests {
             entry("202610230900", "Petr", &[1.0, 0.0]),
             entry("202610010900", "Jana", &[0.0, 1.0]),
         ];
-        let guesses = best_names(&[voice("Remote", &[1.0, 0.0])], gallery, "202610230900");
+        let guesses = best_names(
+            &[voice("Remote", &[1.0, 0.0])],
+            &centres(gallery, "202610230900"),
+        );
         assert!(guesses.is_empty());
     }
 
     #[test]
     fn a_voice_unlike_everyone_stays_unnamed() {
         let gallery = vec![entry("202610010900", "Petr", &[1.0, 0.0])];
-        let guesses = best_names(&[voice("Remote", &[0.3, 1.0])], gallery, "202610230900");
+        let guesses = best_names(
+            &[voice("Remote", &[0.3, 1.0])],
+            &centres(gallery, "202610230900"),
+        );
         assert!(guesses.is_empty());
+    }
+
+    #[test]
+    fn a_paragraph_that_sounds_like_someone_else_goes_to_them() {
+        let gallery = vec![
+            entry("202610010900", "Petr", &[1.0, 0.0, 0.0]),
+            entry("202610010900", "Jana", &[0.0, 1.0, 0.0]),
+            entry("202610010900", "Marek", &[0.0, 0.0, 1.0]),
+        ];
+        let voices = [
+            voice("Remote 1", &[1.0, 0.1, 0.0]),
+            voice("Remote 2", &[0.1, 1.0, 0.0]),
+        ];
+        let paragraphs = vec![
+            // Petr's own speaker: stays.
+            (0, "Remote 1".to_owned(), normalized(vec![0.9, 0.2, 0.1])),
+            // Jana inside Petr's speaker: goes to hers.
+            (1, "Remote 1".to_owned(), normalized(vec![0.0, 1.0, 0.1])),
+            // Marek, merged into both: one new speaker for him.
+            (2, "Remote 1".to_owned(), normalized(vec![0.05, 0.0, 1.0])),
+            (3, "Remote 2".to_owned(), normalized(vec![0.0, 0.05, 1.0])),
+            // Unlike its speaker but like no one known well enough: stays.
+            (4, "Remote 2".to_owned(), normalized(vec![0.6, 0.2, 0.6])),
+        ];
+        let moves = strays(&voices, &paragraphs, gallery, "202610230900");
+        assert_eq!(
+            moves,
+            vec![
+                (1, "Remote 2".to_owned()),
+                (2, "Remote 3".to_owned()),
+                (3, "Remote 3".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_lone_remote_speaker_gets_a_numbered_newcomer() {
+        let gallery = vec![
+            entry("202610010900", "Petr", &[1.0, 0.0]),
+            entry("202610010900", "Marek", &[0.0, 1.0]),
+        ];
+        let paragraphs = vec![(0, "Remote".to_owned(), normalized(vec![0.0, 1.0]))];
+        let moves = strays(
+            &[voice("Remote", &[1.0, 0.0])],
+            &paragraphs,
+            gallery,
+            "202610230900",
+        );
+        assert_eq!(moves, vec![(0, "Remote 2".to_owned())]);
     }
 
     #[test]
