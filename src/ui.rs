@@ -71,6 +71,15 @@ fn source_track(meeting_dir: &std::path::Path) -> PathBuf {
 /// Length of the `YYYYMMDDHHMM` stamp that starts every meeting folder name.
 const MEETING_STAMP_LEN: usize = 12;
 
+/// How often the running app looks whether its binary was replaced on disk.
+const UPGRADE_CHECK: Duration = Duration::from_secs(20);
+
+/// The kernel's link to the binary this process runs.
+const RUNNING_BINARY: &str = "/proc/self/exe";
+
+/// What the kernel appends to that link once the file was replaced.
+const REPLACED_SUFFIX: &str = " (deleted)";
+
 /// Choices in the import dialog: automatic, then a fixed number.
 const SPEAKER_CHOICES: [&str; 7] = ["Automatic", "1", "2", "3", "4", "5", "6"];
 
@@ -134,7 +143,53 @@ impl Hub {
             }
         });
         app.add_action(&quit);
+
+        // The app stays open for days, so without this a package upgrade only
+        // takes effect whenever the app happens to be closed: meetings kept
+        // being transcribed by the old binary a day after its fix was installed.
+        let weak = Rc::downgrade(&hub);
+        glib::timeout_add_local(UPGRADE_CHECK, move || {
+            let Some(hub) = weak.upgrade() else {
+                return glib::ControlFlow::Break;
+            };
+            hub.restart_if_upgraded();
+            glib::ControlFlow::Continue
+        });
         hub
+    }
+
+    /// Starts the app again from the binary a package upgrade put in place of
+    /// the running one, with the meeting that was on screen. Waits until no
+    /// window is busy with a meeting or has the keyboard: a recording, or a
+    /// name half typed, would be lost.
+    fn restart_if_upgraded(&self) {
+        use std::os::unix::process::CommandExt;
+        let Some(upgraded) = upgraded_binary() else {
+            return;
+        };
+        let recorders = self.recorders();
+        if recorders
+            .iter()
+            .any(|r| !r.is_free() || r.window.is_active())
+        {
+            return;
+        }
+        let on_screen = recorders
+            .iter()
+            .rev()
+            .filter(|r| r.state.get() == State::Done)
+            .find_map(|r| r.result_dir.borrow().clone());
+        let mut restart = std::process::Command::new(&upgraded);
+        if let Some(meeting_dir) = on_screen {
+            restart.arg(meeting_dir);
+        }
+        // Replaces this process, so it only returns when it could not.
+        let error = restart.exec();
+        eprintln!(
+            "{}: could not restart from {}: {error}",
+            crate::APP_NAME,
+            upgraded.display()
+        );
     }
 
     fn add_window(self: &Rc<Self>, app: &adw::Application) -> Rc<Recorder> {
@@ -196,13 +251,7 @@ impl Hub {
     /// A window free to show a meeting: the one in front when it is not busy,
     /// else another free one, else a new one.
     fn free_window(self: &Rc<Self>, app: &adw::Application) -> Rc<Recorder> {
-        // A done window still waiting for its chapters or summary keeps its
-        // meeting on screen until they arrive.
-        let free = |r: &Rc<Recorder>| {
-            matches!(r.state.get(), State::Idle | State::Done)
-                && r.generating.borrow().is_none()
-                && r.summarizing.borrow().is_none()
-        };
+        let free = |r: &Rc<Recorder>| r.is_free();
         let recorders = self.recorders();
         let active = app.active_window();
         recorders
@@ -244,6 +293,13 @@ impl Hub {
             _ => {}
         }
     }
+}
+
+/// The binary that replaced the running one, when a package upgrade did.
+fn upgraded_binary() -> Option<PathBuf> {
+    let running = std::fs::read_link(RUNNING_BINARY).ok()?;
+    let replacement = PathBuf::from(running.to_str()?.strip_suffix(REPLACED_SUFFIX)?);
+    replacement.is_file().then_some(replacement)
 }
 
 /// Runs the app. `open` is a `.meeting-recorder` file or a meeting folder to show
@@ -400,6 +456,15 @@ struct Recorder {
 }
 
 impl Recorder {
+    /// Whether the window can show another meeting. A done window still
+    /// waiting for its chapters or summary keeps its meeting on screen until
+    /// they arrive.
+    fn is_free(&self) -> bool {
+        matches!(self.state.get(), State::Idle | State::Done)
+            && self.generating.borrow().is_none()
+            && self.summarizing.borrow().is_none()
+    }
+
     fn new(app: &adw::Application, hub: &Rc<Hub>) -> Rc<Self> {
         let mic = hub.mic.clone();
         let system = hub.system.clone();
@@ -2149,34 +2214,10 @@ impl Recorder {
                         .into_iter()
                         .zip(manifest.speakers.iter().cloned())
                         .collect();
+                    let your_name = settings::load_your_name();
                     let mut names: Vec<String> = labels
                         .iter()
-                        .map(|label| {
-                            if let Some(name) = known.get(label) {
-                                return name.clone();
-                            }
-                            match meeting::side_of(label) {
-                                // The first or only voice on the mic is you. An
-                                // earlier transcript that kept none of your lines
-                                // left no name for the mic, so fall back to the
-                                // name from settings rather than a Room number.
-                                Some((side, 0 | 1)) if side == meeting::DEFAULT_YOU => known
-                                    .get(side)
-                                    .cloned()
-                                    .or_else(|| {
-                                        Some(settings::load_your_name())
-                                            .filter(|name| !name.is_empty())
-                                    })
-                                    .unwrap_or_else(|| label.clone()),
-                                Some((side, 1)) => {
-                                    known.get(side).cloned().unwrap_or_else(|| label.clone())
-                                }
-                                Some((side, n)) if side == meeting::DEFAULT_YOU => {
-                                    format!("Room {n}")
-                                }
-                                _ => label.clone(),
-                            }
-                        })
+                        .map(|label| inherited_name(label, &known, &your_name))
                         .collect();
                     // People named in earlier meetings get their name back
                     // when their voice is clearly theirs; a closer call is
@@ -3319,6 +3360,21 @@ impl Recorder {
                 }
             })
             .collect();
+        // A confirmed name that is a slip of the pen away from someone who
+        // sounds the same is that person: one spelling keeps one voice.
+        let mut names = names;
+        let respelled = confirmed.and_then(|i| {
+            voiceprint::known_spelling(
+                &voiceprint::load(&dir),
+                labels.get(i)?,
+                names.get(i)?,
+                &meeting_stamp(&dir).unwrap_or_default(),
+            )
+            .map(|known| (i, known))
+        });
+        if let Some((i, known)) = &respelled {
+            names[*i] = known.clone();
+        }
         if names.is_empty() || (names == manifest.speakers && confirmed.is_none()) {
             return;
         }
@@ -3371,11 +3427,15 @@ impl Recorder {
         }
         let text = std::fs::read_to_string(&transcript).ok();
         self.redraw_transcript(text.as_deref().unwrap_or(""));
-        self.toast(if remembered {
-            "Saved; the voice will be recognized next time"
-        } else {
-            "Saved"
-        });
+        match (&respelled, remembered) {
+            (Some((_, known)), _) => {
+                // The row still shows what was typed.
+                self.show_speakers();
+                self.toast(&format!("Saved as {known}, as in earlier meetings"));
+            }
+            (None, true) => self.toast("Saved; the voice will be recognized next time"),
+            (None, false) => self.toast("Saved"),
+        }
     }
 
     /// Renames the meeting folder after the name and rewrites the transcript heading.
@@ -4049,9 +4109,59 @@ fn meter_block(name: &str, meter: &gtk::DrawingArea) -> gtk::Box {
     block
 }
 
+/// The name a speaker of a new transcript starts with: the one its label had
+/// before, or the label itself. `known` maps the labels of the previous
+/// transcript (or of the untranscribed recording: You and Remote) to names.
+fn inherited_name(
+    label: &str,
+    known: &std::collections::HashMap<String, String>,
+    your_name: &str,
+) -> String {
+    if let Some(name) = known.get(label) {
+        return name.clone();
+    }
+    match meeting::side_of(label) {
+        // The first or only voice on the mic is you. An earlier transcript
+        // that kept none of your lines left no name for the mic, so fall back
+        // to the name from settings rather than a Room number.
+        Some((side, 0 | 1)) if side == meeting::DEFAULT_YOU => known
+            .get(side)
+            .cloned()
+            .or_else(|| Some(your_name.to_owned()).filter(|name| !name.is_empty()))
+            .unwrap_or_else(|| label.to_owned()),
+        // The only remote voice of the previous transcript is the first of
+        // this one, when it was someone. A fresh recording calls that side
+        // "Remote", and inheriting that would pass for a given name: voice
+        // recognition names only speakers that still carry their label.
+        Some((side, 1)) => known
+            .get(side)
+            .filter(|name| voiceprint::is_person(name))
+            .cloned()
+            .unwrap_or_else(|| label.to_owned()),
+        Some((side, n)) if side == meeting::DEFAULT_YOU => format!("Room {n}"),
+        _ => label.to_owned(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_first_remote_voice_of_a_fresh_recording_keeps_its_label() {
+        let fresh = std::collections::HashMap::from([
+            ("You".to_owned(), "Radim".to_owned()),
+            ("Remote".to_owned(), "Remote".to_owned()),
+        ]);
+        assert_eq!(inherited_name("Remote 1", &fresh, "Radim"), "Remote 1");
+        assert_eq!(inherited_name("Remote 2", &fresh, "Radim"), "Remote 2");
+        assert_eq!(inherited_name("You", &fresh, "Radim"), "Radim");
+
+        let named = std::collections::HashMap::from([("Remote".to_owned(), "Marek".to_owned())]);
+        assert_eq!(inherited_name("Remote 1", &named, "Radim"), "Marek");
+        assert_eq!(inherited_name("You 1", &named, "Radim"), "Radim");
+        assert_eq!(inherited_name("You 2", &named, "Radim"), "Room 2");
+    }
 
     #[test]
     fn a_job_finds_its_meeting_after_a_rename() {

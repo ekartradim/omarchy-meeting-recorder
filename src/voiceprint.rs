@@ -52,6 +52,17 @@ pub const SUGGEST_FROM: f32 = 0.5;
 const MOVE_FROM: f32 = 0.7;
 /// ...when it is less than this like the rest of its speaker.
 const STRAY_BELOW: f32 = 0.45;
+/// A paragraph this much like someone named in other meetings is theirs even
+/// when it is like the rest of its speaker...
+const CLEARLY_FROM: f32 = 0.8;
+/// ...when it is at least this much more like them than like the person its
+/// speaker is recognized as...
+const CLEARER_BY: f32 = 0.2;
+/// ...and no one else in the gallery sounds this much like them.
+const LOOK_ALIKE: f32 = 0.8;
+/// A confirmed name at most this many letters away from the name of someone
+/// who sounds the same is taken for a misspelling of it.
+const MAX_TYPOS: usize = 3;
 /// A person's print is the average over their latest meetings, so a voice
 /// that changes slowly (another headset, another room) is followed.
 const MEETINGS_PER_PERSON: usize = 20;
@@ -317,16 +328,32 @@ fn strays(
         let Some(own) = voices.iter().find(|v| v.label == *label) else {
             continue;
         };
-        if dot(print, &own.print) >= STRAY_BELOW {
-            continue;
-        }
-        let Some((name, score)) = people
+        let Some((name, centre, score)) = people
             .iter()
-            .map(|(name, centre)| (name, dot(print, centre)))
-            .max_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(name, centre)| (name, centre, dot(print, centre)))
+            .max_by(|a, b| a.2.total_cmp(&b.2))
         else {
             continue;
         };
+        let unlike_its_speaker = dot(print, &own.print) < STRAY_BELOW;
+        // When the diarization merges two people into one speaker for long
+        // stretches, the speaker's print is a blend of both and every
+        // paragraph is still like it. The person the speaker is recognized as
+        // tells them apart: a paragraph far more like someone else is theirs.
+        let recognized_as = named
+            .iter()
+            .find(|g| g.label == *label)
+            .and_then(|g| people.iter().find(|(n, _)| *n == g.name));
+        let has_look_alike = people
+            .iter()
+            .any(|(other, c)| other != name && dot(c, centre) >= LOOK_ALIKE);
+        let clearly_someone_else = score >= CLEARLY_FROM
+            && !has_look_alike
+            && recognized_as
+                .is_some_and(|(n, c)| n != name && score - dot(print, c) >= CLEARER_BY);
+        if !unlike_its_speaker && !clearly_someone_else {
+            continue;
+        }
         let already_theirs = named.iter().any(|g| g.label == *label && g.name == *name);
         if score < MOVE_FROM || already_theirs {
             continue;
@@ -418,6 +445,47 @@ fn best_names(voices: &[Voice], centres: &[(String, Vec<f32>)]) -> Vec<Guess> {
         }
     }
     guesses
+}
+
+/// The spelling the gallery already has for `name`, when the speaker with
+/// `label` sounds like that person in other meetings than `meeting` and the
+/// two names differ only by a few letters ("Sárkozi" for "Sárközi"). Without
+/// this every misspelling becomes a person of its own, and the prints of one
+/// voice are split between them.
+pub fn known_spelling(voices: &[Voice], label: &str, name: &str, meeting: &str) -> Option<String> {
+    let voice = voices.iter().find(|v| v.label == label)?;
+    spelling_among(&centres(read_gallery(), meeting), voice, name)
+}
+
+fn spelling_among(centres: &[(String, Vec<f32>)], voice: &Voice, name: &str) -> Option<String> {
+    if centres.iter().any(|(known, _)| known == name) {
+        return None;
+    }
+    centres
+        .iter()
+        .filter(|(known, _)| typos_between(known, name) <= MAX_TYPOS)
+        .map(|(known, centre)| (known, dot(&voice.print, centre)))
+        .filter(|(_, score)| *score >= AUTO_NAME)
+        .max_by(|a, b| a.1.total_cmp(&b.1))
+        .map(|(known, _)| known.clone())
+}
+
+/// Letters to add, drop or replace to turn one name into the other (the
+/// Levenshtein distance), ignoring case.
+fn typos_between(a: &str, b: &str) -> usize {
+    let a: Vec<char> = a.to_lowercase().chars().collect();
+    let b: Vec<char> = b.to_lowercase().chars().collect();
+    let mut row: Vec<usize> = (0..=b.len()).collect();
+    for (i, x) in a.iter().enumerate() {
+        let mut diagonal = row[0];
+        row[0] = i + 1;
+        for (j, y) in b.iter().enumerate() {
+            let replaced = diagonal + usize::from(x != y);
+            diagonal = row[j + 1];
+            row[j + 1] = replaced.min(row[j] + 1).min(row[j + 1] + 1);
+        }
+    }
+    row[b.len()]
 }
 
 /// Keeps the voices of `meeting` under the names they have now. Whatever the
@@ -833,6 +901,25 @@ mod tests {
     }
 
     #[test]
+    fn a_misspelled_name_of_a_known_voice_gets_its_known_spelling() {
+        let gallery = vec![
+            entry("202610010900", "Eszter Sárközi", &[1.0, 0.0]),
+            entry("202610010900", "Marek Rathouzský", &[0.0, 1.0]),
+        ];
+        let people = centres(gallery, "202610230900");
+        let eszter = voice("Remote 1", &[0.9, 0.1]);
+        let known = |name: &str| spelling_among(&people, &eszter, name);
+        assert_eq!(known("Eszter Sárkozi").as_deref(), Some("Eszter Sárközi"));
+        assert_eq!(known("eszter sarkozi").as_deref(), Some("Eszter Sárközi"));
+        // Spelled as before, someone else entirely, or a similar name on
+        // another voice: the name stays as typed.
+        assert_eq!(known("Eszter Sárközi"), None);
+        assert_eq!(known("Petra Nová"), None);
+        assert_eq!(known("Marek Ratouszký"), None);
+        assert_eq!(typos_between("Marek Ratouszký", "Marek Rathouzský"), 3);
+    }
+
+    #[test]
     fn each_name_goes_to_the_voice_most_like_it() {
         let gallery = vec![entry("202610010900", "Petr", &[1.0, 0.0, 0.0])];
         // Both sound like Petr; only the closer one is him.
@@ -901,6 +988,33 @@ mod tests {
                 (3, "Remote 3".to_owned()),
             ]
         );
+    }
+
+    #[test]
+    fn a_person_merged_into_someone_for_a_stretch_goes_back_to_their_speaker() {
+        let gallery = vec![
+            entry("202610010900", "Ondra", &[1.0, 0.0, 0.0, 0.0]),
+            entry("202610010900", "Kristian", &[0.0, 1.0, 0.0, 0.0]),
+            entry("202610010900", "Jan", &[0.0, 0.0, 1.0, 0.0]),
+            entry("202610010900", "Pavel", &[0.0, 0.0, 0.9, 0.44]),
+        ];
+        // Remote 1 is Kristian with Ondra's first minutes in it, so Ondra's
+        // paragraphs are still like Remote 1 as a whole.
+        let voices = [
+            voice("Remote 1", &[0.6, 0.8, 0.0, 0.0]),
+            voice("Remote 2", &[1.0, 0.0, 0.0, 0.0]),
+            voice("Remote 3", &[0.0, 0.3, 0.9, 0.0]),
+        ];
+        let paragraphs = vec![
+            (0, "Remote 1".to_owned(), normalized(vec![0.95, 0.3, 0.0, 0.0])),
+            (1, "Remote 1".to_owned(), normalized(vec![0.2, 1.0, 0.0, 0.0])),
+            // Like Kristian and Ondra alike: stays.
+            (2, "Remote 1".to_owned(), normalized(vec![0.7, 0.7, 0.0, 0.0])),
+            // Pavel sounds like Jan, so he is not pulled out of Jan's speaker.
+            (3, "Remote 3".to_owned(), normalized(vec![0.0, 0.0, 0.6, 0.8])),
+        ];
+        let moves = strays(&voices, &paragraphs, gallery, "202610230900");
+        assert_eq!(moves, vec![(0, "Remote 2".to_owned())]);
     }
 
     #[test]
