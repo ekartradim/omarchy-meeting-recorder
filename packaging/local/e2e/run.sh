@@ -21,5 +21,5 @@ dbus-run-session -- bash -c '
   sleep 1
   IFS=$'"'"'\n'"'"' read -r -d "" -a M <<< "$COPIES"
   python3 $HERE/drive.py "$BIN" "${M[@]}" ; code=$?
-  pkill -f "^$BIN" ; pkill -f "[a]ddress=unix:path=$S/r/a11y"; kill %1 2>/dev/null
+  pkill -f "[a]ddress=unix:path=$S/r/a11y"; kill %1 2>/dev/null
   exit $code' 2> $S/app.log

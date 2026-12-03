@@ -24,10 +24,14 @@ def button():
         if hit: return hit
 
 failed = False
+# The first launch is the app under test; later ones hand their meeting to it
+# and exit. Stopped by handle: matching on the binary's path would also kill
+# the real app when the installed binary is the one under test.
+launched = []
 for m in meetings:
     mf = glob.glob(m + '/*.meeting-recorder')[0]
     before = os.stat(mf).st_mtime
-    subprocess.Popen([BIN, m])
+    launched.append(subprocess.Popen([BIN, m]))
     deadline = time.time() + 60
     while not (b := button()) and time.time() < deadline: time.sleep(1)
     assert b, 'no Transcribe again button'
@@ -48,4 +52,6 @@ for m in meetings:
     lines = {n: text.count(f'] {n}:**') for n in man['speakers']}
     print(('PASS' if ok else 'FAIL'), os.path.basename(m), f'{time.time()-started:.0f}s')
     print('   got     ', got); print('   expected', expected); print('   lines   ', lines)
+for app in launched:
+    app.terminate()
 sys.exit(failed)
